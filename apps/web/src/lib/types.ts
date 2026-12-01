@@ -772,3 +772,336 @@ export interface ResearchDispatchResponse {
   tombstone_warnings: Record<string, unknown>[];
   duplicate_blocked: boolean;
 }
+
+// ---------------------------------------------------------------- V4 · free-market sync + paper ledger
+export interface DiskBudgetReport {
+  lake_root: string;
+  lake_size_mb: number;
+  raw_cache_mb: number;
+  canonical_mb: number;
+  state_db_mb: number;
+  snapshot_count: number;
+  disk_free_gb: number;
+  disk_total_gb: number;
+  projected_annual_mb: number;
+  retention_policy: string;
+  storage_tier: 'ubuntu1_local' | 'win4090_offload' | string;
+  within_budget: boolean;
+  recommendation: string;
+}
+
+/** Schema `MarketSyncRequest`. Dates arrive as ISO strings. */
+export interface MarketSyncRequest {
+  mode?: 'incremental' | 'full' | 'check';
+  start_date?: string;
+  end_date?: string | null;
+  include_cn_stocks?: boolean;
+  include_cn_etfs?: boolean;
+  include_us_core?: boolean;
+  include_intraday_60m?: boolean;
+  max_cn_etfs?: number;
+  retain_daily?: number;
+  retain_monthly?: number;
+}
+
+/**
+ * `POST /data/sync` body used by the free-market panel.
+ * Provider enum is the wire contract; `full` is accepted in addition to the Q1 sync modes.
+ */
+export interface FreeMarketSyncRequest {
+  provider: 'free_market' | 'tushare' | 'baostock' | 'edgar';
+  mode: 'check' | 'incremental' | 'full';
+}
+
+export interface MarketSyncResult {
+  status?: 'ok' | 'partial' | 'failed' | string;
+  mode?: 'incremental' | 'full' | 'check' | string;
+  snapshot_id?: string | null;
+  as_of_date?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  providers_used?: string[];
+  cn_stock_count?: number;
+  cn_etf_count?: number;
+  us_symbol_count?: number;
+  bars_added?: number;
+  bars_total?: number;
+  intraday_60m_rows?: number;
+  pit_financial_rows?: number;
+  qa_status?: 'pass' | 'warn' | 'fail' | 'skipped' | string;
+  disk_mb?: number;
+  gc_removed_snapshots?: string[];
+  duration_sec?: number;
+  warnings?: string[];
+  reason?: string;
+  ok?: boolean;
+  message?: string;
+  provider?: string;
+}
+
+export interface StrategyQualificationReport {
+  strategy_id: string;
+  name: string;
+  family: string;
+  universe_id: string;
+  granularity: string;
+  rebalance_cadence: string;
+  is_start: string;
+  is_end: string;
+  prefix_invariance_passed: boolean;
+  prefix_max_abs_diff: number;
+  prefix_dates_tested: number;
+  buy_fill_rate_pct: number;
+  unbuyable_limit_up_count: number;
+  unsellable_limit_down_count: number;
+  is_ann_return_pct: number;
+  is_benchmark_ann_pct: number;
+  is_excess_ann_pct: number;
+  is_sharpe: number;
+  is_sortino: number;
+  is_max_dd_pct: number;
+  is_calmar: number;
+  is_win_rate_pct: number;
+  is_turnover_ann: number;
+  cpcv_pbo: number;
+  dsr: number;
+  vwap_stress_sharpe: number;
+  param_perturbation_min_ratio: number;
+  qualified: boolean;
+  rejection_reasons: string[];
+  math_formula: string;
+  indicator_rules: string[];
+}
+
+export type PaperAssetClass = 'CN_ETF' | 'CN_STOCK' | 'CN_MULTI' | 'US_EQ';
+export type PaperAssetType = 'ETF' | 'STOCK' | 'STRATEGY';
+export type PaperOrderStatus =
+  | 'FILLED'
+  | 'REJECTED_LIMIT_UP'
+  | 'DEFERRED_LIMIT_DOWN'
+  | 'REJECTED_SUSPENDED'
+  | 'REJECTED_LIQUIDITY'
+  | 'REJECTED_LIMIT_GUARD'
+  | 'SKIPPED_T1';
+
+export interface PaperStrategySpec {
+  strategy_id: string;
+  name: string;
+  family: string;
+  description: string;
+  universe_id: string;
+  asset_class: PaperAssetClass | string;
+  granularity: string;
+  rebalance_cadence: string;
+  initial_capital: number;
+  start_date: string;
+  params?: Record<string, unknown>;
+  indicator_summary: string;
+  execution_rules: string;
+  math_derivation: string;
+  qualification?: StrategyQualificationReport | null;
+  active?: boolean;
+}
+
+export interface PaperStrategyOverview {
+  spec: PaperStrategySpec;
+  as_of_date: string;
+  nav: number;
+  initial_capital: number;
+  daily_pnl: number;
+  daily_return_pct: number;
+  cum_pnl: number;
+  cum_return_pct: number;
+  ann_return_pct: number;
+  sharpe: number;
+  max_dd_pct: number;
+  win_rate_pct: number;
+  realized_pnl: number;
+  unrealized_pnl: number;
+  positions_count: number;
+  cash_pct: number;
+  buy_fill_rate_pct: number;
+  total_orders: number;
+  filled_orders: number;
+  rejected_orders: number;
+  recent_5d_return_pct: number;
+  recent_20d_return_pct: number;
+  rank_by_cum_pnl: number;
+  rank_by_daily_pnl: number;
+}
+
+export interface PaperPositionRecord {
+  strategy_id: string;
+  as_of_date: string;
+  symbol: string;
+  name: string;
+  asset_type: 'ETF' | 'STOCK' | string;
+  shares: number;
+  avg_cost: number;
+  close_price: number;
+  prev_close: number;
+  market_value: number;
+  weight_pct: number;
+  daily_pnl: number;
+  daily_return_pct: number;
+  unrealized_pnl: number;
+  unrealized_return_pct: number;
+  entry_date: string;
+  holding_days: number;
+  stop_loss_price?: number | null;
+  take_profit_price?: number | null;
+  signal_score: number;
+}
+
+export interface PaperOrderRecord {
+  order_id: string;
+  strategy_id: string;
+  signal_date: string;
+  exec_date: string;
+  symbol: string;
+  name: string;
+  asset_type: 'ETF' | 'STOCK' | string;
+  side: 'BUY' | 'SELL';
+  target_shares: number;
+  filled_shares: number;
+  ref_close: number;
+  limit_guard_price?: number | null;
+  exec_price?: number | null;
+  notional: number;
+  commission: number;
+  stamp_duty: number;
+  slippage_cost: number;
+  total_cost: number;
+  realized_pnl: number;
+  status: PaperOrderStatus | string;
+  reason: string;
+  indicators?: Record<string, unknown>;
+}
+
+export interface PaperDailyNavRecord {
+  strategy_id: string;
+  trade_date: string;
+  nav: number;
+  cash: number;
+  market_value: number;
+  daily_pnl: number;
+  daily_return_pct: number;
+  cum_pnl: number;
+  cum_return_pct: number;
+  benchmark_return_pct?: number;
+  excess_return_pct?: number;
+  drawdown_pct: number;
+  positions_count: number;
+  turnover_pct?: number;
+  trades_filled?: number;
+  trades_rejected?: number;
+  buy_fill_rate_pct?: number;
+  realized_pnl_cum?: number;
+  unrealized_pnl?: number;
+}
+
+export interface PaperPnlRankingItem {
+  rank: number;
+  scope: 'strategy' | 'position_daily' | 'position_cum' | 'symbol_daily' | 'symbol_cum' | string;
+  direction: 'gain' | 'loss' | 'all' | string;
+  strategy_id: string;
+  strategy_name: string;
+  symbol?: string | null;
+  name: string;
+  asset_type: PaperAssetType | string;
+  trade_date: string;
+  daily_pnl: number;
+  daily_return_pct: number;
+  cum_pnl: number;
+  cum_return_pct: number;
+  realized_pnl: number;
+  unrealized_pnl: number;
+  market_value: number;
+  weight_pct: number;
+  sharpe?: number | null;
+  max_dd_pct?: number | null;
+  win_rate_pct?: number | null;
+  buy_fill_rate_pct?: number | null;
+  status_tag: string;
+}
+
+export interface PaperDailySignalItem {
+  strategy_id: string;
+  strategy_name: string;
+  signal_date: string;
+  expected_exec_date: string;
+  symbol: string;
+  name: string;
+  asset_type: 'ETF' | 'STOCK' | string;
+  action: 'BUY' | 'SELL' | 'HOLD';
+  target_weight_pct: number;
+  current_weight_pct: number;
+  ref_close: number;
+  limit_guard_price?: number | null;
+  stop_loss_price?: number | null;
+  take_profit_price?: number | null;
+  expected_buyability_pct: number;
+  adv_20d_mn: number;
+  score: number;
+  indicator_readings: Record<string, number>;
+  rationale: string;
+}
+
+/** Curve point. `trade_date` / `cum_pnl` cover a ledger pass-through before the API renames fields. */
+export interface PaperEquityPoint {
+  date: string;
+  nav: number;
+  cum_return_pct: number;
+  drawdown_pct: number;
+  daily_return_pct: number;
+  trade_date?: string;
+  cum_pnl?: number;
+  daily_pnl?: number;
+}
+
+export interface PaperStrategyDetailResponse {
+  overview: PaperStrategyOverview;
+  nav_series: PaperDailyNavRecord[];
+  positions: PaperPositionRecord[];
+  orders: PaperOrderRecord[];
+  next_signals: PaperDailySignalItem[];
+  position_gainers: PaperPnlRankingItem[];
+  position_losers: PaperPnlRankingItem[];
+}
+
+export interface PaperDashboardResponse {
+  as_of_date: string;
+  snapshot_id: string;
+  sim_start_date: string;
+  total_initial_capital: number;
+  total_nav: number;
+  total_daily_pnl: number;
+  total_daily_return_pct: number;
+  total_cum_pnl: number;
+  total_cum_return_pct: number;
+  overall_buy_fill_rate_pct: number;
+  strategies: PaperStrategyOverview[];
+  strategy_ranking_daily: PaperPnlRankingItem[];
+  strategy_ranking_cum: PaperPnlRankingItem[];
+  position_daily_gainers: PaperPnlRankingItem[];
+  position_daily_losers: PaperPnlRankingItem[];
+  position_cum_gainers: PaperPnlRankingItem[];
+  position_cum_losers: PaperPnlRankingItem[];
+  actionable_signals: PaperDailySignalItem[];
+  equity_curves: Record<string, PaperEquityPoint[]>;
+  recent_orders: PaperOrderRecord[];
+  disk_budget?: DiskBudgetReport | null;
+}
+
+export interface PaperStepStrategyResult {
+  last_trade_date?: string | null;
+  nav?: number;
+  processed?: number;
+}
+
+export interface PaperStepSummary {
+  as_of_date?: string | null;
+  strategies?: Record<string, PaperStepStrategyResult>;
+  snapshot_id?: string | null;
+  message?: string;
+}

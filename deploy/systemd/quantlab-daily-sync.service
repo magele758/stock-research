@@ -1,0 +1,18 @@
+[Unit]
+Description=QuantLab daily incremental market sync and paper trading
+Documentation=file://%h/stock-research/deploy/systemd/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/stock-research
+EnvironmentFile=-%h/.config/opc-services/quantlab.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=%h/stock-research/packages/quant-core/src
+ExecStart=%h/stock-research/.venv/bin/python %h/stock-research/scripts/run_daily_pipeline.py --mode incremental
+TimeoutStartSec=infinity
+Nice=10
+
+[Install]
+WantedBy=default.target

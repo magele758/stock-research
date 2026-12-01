@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Literal
 
-from fastapi import APIRouter, Header, Query
+from fastapi import APIRouter, Body, Header, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from quant_core.schemas import (
@@ -20,6 +20,7 @@ from quant_core.schemas import (
     CpcvResult,
     DataHealthReport,
     DatasetSnapshot,
+    DiskBudgetReport,
     ExperimentRecord,
     FactorCorrRequest,
     FactorCorrResult,
@@ -31,6 +32,8 @@ from quant_core.schemas import (
     FormalVerifyRequest,
     GlossaryListResponse,
     GlossaryTerm,
+    PaperDashboardResponse,
+    PaperStrategyDetailResponse,
     PortfolioOptRequest,
     PortfolioOptResult,
     PublishFindingRequest,
@@ -52,8 +55,21 @@ router = APIRouter(prefix="/api/v1")
 class SyncRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["tushare", "baostock", "edgar"]
-    mode: Literal["check", "incremental"] = "check"
+    provider: Literal["free_market", "tushare", "baostock", "edgar"] = "free_market"
+    mode: Literal["check", "incremental", "full"] = "check"
+    start_date: date = date(2024, 2, 1)
+    end_date: date | None = None
+    max_cn_etfs: int = Field(default=200, ge=20, le=500)
+    include_intraday_60m: bool = True
+
+
+class PaperStepRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    start_date: date | None = None
+    end_date: date | None = None
+    reset: bool = False
+    snapshot_id: str | None = None
 
 
 class TombstoneCreateRequest(BaseModel):
@@ -99,7 +115,19 @@ def data_universe(
 
 @router.post("/data/sync", tags=["data"])
 def data_sync(req: SyncRequest) -> dict[str, Any]:
-    return service.data_sync(req.provider, req.mode)
+    return service.data_sync(
+        req.provider,
+        req.mode,
+        start_date=req.start_date,
+        end_date=req.end_date,
+        max_cn_etfs=req.max_cn_etfs,
+        include_intraday_60m=req.include_intraday_60m,
+    )
+
+
+@router.get("/data/disk-budget", response_model=DiskBudgetReport, tags=["data"])
+def data_disk_budget() -> DiskBudgetReport:
+    return service.disk_budget()
 
 
 # -- Q2 ----------------------------------------------------------------------
@@ -344,3 +372,41 @@ def research_tombstones_add(req: TombstoneCreateRequest) -> dict[str, Any]:
 @router.get("/research/clusters", tags=["research"])
 def research_clusters(probe_health: bool = Query(False)) -> dict[str, Any]:
     return service.research_clusters(probe_health)
+
+
+# -- V4 paper ledger (simulated fills only; no broker) -----------------------------
+
+
+@router.get("/paper/dashboard", response_model=PaperDashboardResponse, tags=["paper"])
+def paper_dashboard(
+    as_of_date: date | None = None,
+    top_n: int = Query(15, ge=1, le=100),
+) -> PaperDashboardResponse:
+    return service.paper_dashboard(as_of_date, top_n)
+
+
+@router.get("/paper/strategies/{strategy_id}", response_model=PaperStrategyDetailResponse, tags=["paper"])
+def paper_strategy(strategy_id: str) -> PaperStrategyDetailResponse:
+    return service.paper_strategy(strategy_id)
+
+
+@router.get("/paper/rankings", tags=["paper"])
+def paper_rankings(
+    as_of_date: date | None = None,
+    scope: str = Query("all"),
+    top_n: int = Query(20, ge=1, le=100),
+) -> dict[str, Any]:
+    return service.paper_rankings(as_of_date, scope, top_n)
+
+
+@router.get("/paper/signals", tags=["paper"])
+def paper_signals(
+    strategy_id: str | None = None,
+    action: str | None = None,
+) -> dict[str, Any]:
+    return service.paper_signals(strategy_id, action)
+
+
+@router.post("/paper/step", tags=["paper"])
+def paper_step(req: PaperStepRequest = Body(default_factory=PaperStepRequest)) -> dict[str, Any]:
+    return service.paper_step(req.start_date, req.end_date, req.reset, req.snapshot_id)

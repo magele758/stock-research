@@ -571,9 +571,13 @@ class QuantLake:
         life_path = self._resolve_table_path(sid, "instrument_lifecycle")
         return pl.read_parquet(life_path).sort("listing_id")
 
-    def run_qa_sentinel(self, snapshot_id: str | None = None) -> DataHealthReport:
+    def run_qa_sentinel(self, snapshot_id: str | None = None, *, force: bool = False) -> DataHealthReport:
         """Execute all 7 hard end-of-day QA audits against a frozen snapshot and persist QA run."""
         sid = self._resolve_snapshot_id(snapshot_id)
+        if not force:
+            cached = self.registry.get_latest_qa_run(sid)
+            if cached is not None:
+                return cached
         manifest = self._read_manifest(sid)
         snap = self.registry.get_snapshot(sid)
         as_of = (
@@ -599,6 +603,67 @@ class QuantLake:
         )
         self.registry.save_qa_run(report)
         return report
+
+    def save_bars_60m(self, df: pl.DataFrame) -> Path:
+        """Persist rolling 60-minute intraday bar cache under raw/bars_60m.parquet."""
+        out = self.root_dir / "raw" / "bars_60m.parquet"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(".parquet.tmp")
+        df.write_parquet(tmp, compression="zstd")
+        tmp.replace(out)
+        return out
+
+    def load_bars_60m(self, symbols: list[str] | None = None) -> pl.DataFrame:
+        """Load optional 60-minute intraday bar cache if present."""
+        path = self.root_dir / "raw" / "bars_60m.parquet"
+        if not path.exists():
+            return pl.DataFrame()
+        df = pl.read_parquet(path)
+        if symbols:
+            df = df.filter(pl.col("symbol").is_in(symbols))
+        return df
+
+    def prune_snapshots(
+        self,
+        *,
+        retain_daily: int = 14,
+        retain_monthly: int = 12,
+        keep_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Retention GC for canonical snapshots to keep disk usage bounded while preserving monthly checkpoints & golden snapshots."""
+        import shutil
+
+        snaps = self.list_snapshots()
+        if len(snaps) <= retain_daily:
+            return []
+        ordered = sorted(snaps, key=lambda s: (s.as_of, s.created_at), reverse=True)
+        protected: set[str] = set(keep_ids or set())
+        for s in ordered:
+            if "golden" in s.snapshot_id.lower() or "pinned" in s.snapshot_id.lower():
+                protected.add(s.snapshot_id)
+        for s in ordered[: max(retain_daily, 1)]:
+            protected.add(s.snapshot_id)
+        seen_months: set[str] = set()
+        for s in ordered:
+            ym = s.as_of.strftime("%Y-%m")
+            if ym not in seen_months and len(seen_months) < retain_monthly:
+                seen_months.add(ym)
+                protected.add(s.snapshot_id)
+
+        removed: list[str] = []
+        for s in ordered:
+            if s.snapshot_id in protected:
+                continue
+            for tbl in CANONICAL_TABLES:
+                snap_dir = self.root_dir / "canonical" / tbl / f"snapshot={s.snapshot_id}"
+                if snap_dir.exists():
+                    shutil.rmtree(snap_dir, ignore_errors=True)
+            mpath = self._manifest_path(s.snapshot_id)
+            if mpath.exists():
+                mpath.unlink(missing_ok=True)
+            self.registry.delete_snapshot(s.snapshot_id) if hasattr(self.registry, "delete_snapshot") else None
+            removed.append(s.snapshot_id)
+        return removed
 
     def export_qlib_bin(
         self,

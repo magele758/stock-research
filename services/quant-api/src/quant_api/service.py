@@ -193,9 +193,19 @@ def universe(universe_id: str, as_of_date: date | None = None, snapshot_id: str 
     }
 
 
-def data_sync(provider: str, mode: str = "check") -> dict[str, Any]:
+def data_sync(
+    provider: str,
+    mode: str = "check",
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    max_cn_etfs: int = 200,
+    include_intraday_60m: bool = True,
+) -> dict[str, Any]:
     """Validate (or sync) a provider. Never fabricates data; failures are reported verbatim."""
     name = provider.lower()
+    if name == "free_market":
+        return _sync_free_market(mode, start_date, end_date, max_cn_etfs, include_intraday_60m)
     latest = deps.latest_snapshot_or_none() if _lake_ok() else None
     base = {
         "provider": name,
@@ -1210,3 +1220,251 @@ def research_publish_external(
     if resp.duplicate_blocked:
         raise InvalidArgument("duplicate of a falsified tombstone; pass an existing study_id or change the expression")
     return research_publish(resp.study.study_id, req.model_copy(update={"snapshot_id": snap.snapshot_id}))
+
+
+# ===========================================================================
+# V4.0 free-market sync + paper ledger
+# ===========================================================================
+
+
+def _json_ready(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(k): _json_ready(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(v) for v in value]
+    if isinstance(value, float) and (value != value or value in {float("inf"), float("-inf")}):
+        return None
+    return value
+
+
+def _paper_snapshot_id() -> str:
+    snap = deps.latest_snapshot_or_none()
+    return snap.snapshot_id if snap is not None else "none"
+
+
+def _paper_db_path(lake: Any):
+    from pathlib import Path
+
+    db = getattr(lake, "db_path", None)
+    if db:
+        return Path(db)
+    return deps.state_dir() / "paper_ledger.db"
+
+
+def _open_paper_ledger() -> Any:
+    try:
+        lake = deps.get_lake()
+    except ServiceUnavailable:
+        return None
+    try:
+        from quant_core.paper import PaperLedger
+
+        return PaperLedger(_paper_db_path(lake))
+    except Exception:  # noqa: BLE001 - empty ledger response must never 500
+        return None
+
+
+def _safe_disk_budget() -> Any:
+    try:
+        return disk_budget()
+    except Exception:  # noqa: BLE001 - budget is optional on the empty dashboard
+        return None
+
+
+def _empty_paper_dashboard(snapshot_id: str, budget: Any) -> Any:
+    from quant_core.schemas import PaperDashboardResponse
+
+    today = date.today()
+    return PaperDashboardResponse(
+        as_of_date=today,
+        snapshot_id=snapshot_id or "none",
+        sim_start_date=today,
+        total_initial_capital=0.0,
+        total_nav=0.0,
+        total_daily_pnl=0.0,
+        total_daily_return_pct=0.0,
+        total_cum_pnl=0.0,
+        total_cum_return_pct=0.0,
+        overall_buy_fill_rate_pct=0.0,
+        strategies=[],
+        strategy_ranking_daily=[],
+        strategy_ranking_cum=[],
+        position_daily_gainers=[],
+        position_daily_losers=[],
+        position_cum_gainers=[],
+        position_cum_losers=[],
+        actionable_signals=[],
+        equity_curves={},
+        recent_orders=[],
+        disk_budget=budget,
+    )
+
+
+def _sync_free_market(
+    mode: str,
+    start_date: date | None,
+    end_date: date | None,
+    max_cn_etfs: int,
+    include_intraday_60m: bool,
+) -> dict[str, Any]:
+    from pydantic import ValidationError
+    from quant_core.lake.sync_pipeline import run_market_sync
+    from quant_core.schemas import MarketSyncRequest
+
+    try:
+        req = MarketSyncRequest(
+            mode=mode,  # type: ignore[arg-type]
+            start_date=start_date or date(2024, 2, 1),
+            end_date=end_date,
+            max_cn_etfs=max_cn_etfs,
+            include_intraday_60m=include_intraday_60m,
+        )
+    except ValidationError as exc:
+        msg = "; ".join(str(err.get("msg", "invalid")) for err in exc.errors()[:5])
+        raise InvalidArgument(msg) from exc
+    result = run_market_sync(deps.get_lake(), req)
+    return result.model_dump(mode="json")
+
+
+def disk_budget() -> Any:
+    from quant_core.lake.sync_pipeline import compute_disk_budget
+    from quant_core.schemas import DiskBudgetReport
+
+    report = compute_disk_budget(deps.get_lake())
+    return report if isinstance(report, DiskBudgetReport) else DiskBudgetReport.model_validate(report)
+
+
+def paper_dashboard(as_of_date: date | None = None, top_n: int = 15) -> Any:
+    top_n = max(1, min(int(top_n), 100))
+    snap_id = _paper_snapshot_id()
+    budget = _safe_disk_budget()
+    ledger = _open_paper_ledger()
+    if ledger is None:
+        return _empty_paper_dashboard(snap_id, budget)
+    try:
+        probe = ledger.get_dashboard(snapshot_id=snap_id, top_n=top_n)
+    except Exception:  # noqa: BLE001
+        return _empty_paper_dashboard(snap_id, budget)
+    if not probe.strategies:
+        return _empty_paper_dashboard(snap_id, budget)
+    dash = probe
+    if as_of_date is not None:
+        try:
+            dash = ledger.get_dashboard(snapshot_id=snap_id, as_of_date=as_of_date, top_n=top_n)
+        except Exception:  # noqa: BLE001
+            return _empty_paper_dashboard(snap_id, budget)
+    return dash.model_copy(update={"disk_budget": budget, "snapshot_id": snap_id})
+
+
+def paper_strategy(strategy_id: str) -> Any:
+    ledger = _open_paper_ledger()
+    if ledger is None:
+        raise NotFound(f"paper strategy {strategy_id!r} not found")
+    known = {spec.strategy_id for spec in ledger.list_strategies()}
+    if strategy_id not in known:
+        raise NotFound(f"paper strategy {strategy_id!r} not found")
+    try:
+        return ledger.get_strategy_detail(strategy_id)
+    except KeyError as exc:
+        raise NotFound(f"paper strategy {strategy_id!r} not found") from exc
+
+
+def paper_rankings(as_of_date: date | None = None, scope: str = "all", top_n: int = 20) -> dict[str, Any]:
+    top_n = max(1, min(int(top_n), 100))
+    scope_key = (scope or "all").strip() or "all"
+    as_of_out = as_of_date or date.today()
+    ledger = _open_paper_ledger()
+    if ledger is None:
+        return {"as_of_date": as_of_out.isoformat(), "rankings": {}}
+    try:
+        rankings = ledger.get_pnl_rankings(as_of_date=as_of_date, scope=scope_key, top_n=top_n)
+    except Exception:  # noqa: BLE001
+        return {"as_of_date": as_of_out.isoformat(), "rankings": {}}
+    payload: dict[str, list[dict[str, Any]]] = {}
+    found: date | None = None
+    for key, rows in rankings.items():
+        payload[key] = [row.model_dump(mode="json") for row in rows]
+        if found is None and rows:
+            found = rows[0].trade_date
+    if as_of_date is not None:
+        as_of_out = as_of_date
+    elif found is not None:
+        as_of_out = found
+    return {"as_of_date": as_of_out.isoformat(), "rankings": payload}
+
+
+def paper_signals(strategy_id: str | None = None, action: str | None = None) -> dict[str, Any]:
+    ledger = _open_paper_ledger()
+    if ledger is None:
+        if strategy_id:
+            raise NotFound(f"paper strategy {strategy_id!r} not found")
+        return {"count": 0, "signals": []}
+    known = [spec.strategy_id for spec in ledger.list_strategies()]
+    if strategy_id:
+        if strategy_id not in known:
+            raise NotFound(f"paper strategy {strategy_id!r} not found")
+        ids = [strategy_id]
+    else:
+        ids = known
+    act = action.strip().upper() if action else None
+    if act is not None and act not in {"BUY", "SELL", "HOLD"}:
+        raise InvalidArgument("action must be BUY, SELL or HOLD")
+    items = []
+    for sid in ids:
+        batch = ledger.get_latest_signals(sid)
+        if act:
+            batch = [row for row in batch if row.action == act]
+        items.extend(batch)
+    items.sort(key=lambda row: (row.strategy_id, row.symbol, row.action))
+    return {"count": len(items), "signals": [row.model_dump(mode="json") for row in items]}
+
+
+def _load_universe_bars(lake: Any, universe_id: str, start: date | None, end: date | None, snapshot_id: str | None):
+    try:
+        frame = lake.load_bars(universe_id, start, end, snapshot_id)
+    except Exception:  # noqa: BLE001 - a missing universe must not abort the whole step
+        return None
+    if frame is None or getattr(frame, "is_empty", lambda: True)():
+        return None
+    return frame
+
+
+def paper_step(
+    start_date: date | None = None,
+    end_date: date | None = None,
+    reset: bool = False,
+    snapshot_id: str | None = None,
+) -> dict[str, Any]:
+    from quant_core.paper import PaperTradingEngine
+    from quant_core.strategies.registry import get_paper_strategy_specs
+
+    lake = deps.get_lake()
+    if snapshot_id:
+        sid = deps.require_snapshot(snapshot_id).snapshot_id
+    else:
+        latest = deps.latest_snapshot_or_none()
+        sid = latest.snapshot_id if latest else None
+    ledger = _open_paper_ledger()
+    if ledger is None:
+        raise ServiceUnavailable("paper ledger is not available")
+    pairs = get_paper_strategy_specs()
+    bars_by: dict[str, Any] = {}
+    for spec, _strategy in pairs:
+        uid = spec.universe_id
+        if uid not in bars_by:
+            bars_by[uid] = _load_universe_bars(lake, uid, start_date, end_date, sid)
+    summary = PaperTradingEngine(ledger).run_backfill_or_step(
+        pairs,
+        bars_by,
+        start_date=start_date or date(2026, 2, 2),
+        end_date=end_date,
+        reset=bool(reset),
+    )
+    out = _json_ready(summary)
+    out["snapshot_id"] = sid
+    out["reset"] = bool(reset)
+    return out

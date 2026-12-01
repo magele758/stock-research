@@ -24,6 +24,8 @@ class BoardType(str, Enum):
     CHINEXT = "CHINEXT"
     STAR = "STAR"
     BSE = "BSE"
+    ETF = "ETF"
+    ETF_20 = "ETF_20"
     NASDAQ = "NASDAQ"
     NYSE = "NYSE"
 
@@ -1234,3 +1236,325 @@ class ResearchDispatchResponse(BaseModel):
     detail: ResearchStudyDetail | None = None
     tombstone_warnings: list[dict[str, Any]] = Field(default_factory=list)
     duplicate_blocked: bool = False
+
+
+# ---------------------------------------------------------------------------
+# V4.0 · Real Free Market Sync, Strategy Audit & Paper Trading Leaderboard
+# ---------------------------------------------------------------------------
+
+
+class DiskBudgetReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lake_root: str
+    lake_size_mb: float
+    raw_cache_mb: float
+    canonical_mb: float
+    state_db_mb: float
+    snapshot_count: int
+    disk_free_gb: float
+    disk_total_gb: float
+    projected_annual_mb: float
+    retention_policy: str
+    storage_tier: Literal["ubuntu1_local", "win4090_offload"] = "ubuntu1_local"
+    within_budget: bool = True
+    recommendation: str = ""
+
+
+class MarketSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["incremental", "full", "check"] = "incremental"
+    start_date: date = date(2024, 2, 1)
+    end_date: date | None = None
+    include_cn_stocks: bool = True
+    include_cn_etfs: bool = True
+    include_us_core: bool = True
+    include_intraday_60m: bool = True
+    max_cn_etfs: int = Field(default=200, ge=20, le=500)
+    retain_daily: int = Field(default=14, ge=3, le=90)
+    retain_monthly: int = Field(default=12, ge=1, le=36)
+
+
+class MarketSyncResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["ok", "partial", "failed"]
+    mode: Literal["incremental", "full", "check"]
+    snapshot_id: str | None = None
+    as_of_date: date | None = None
+    start_date: date
+    end_date: date
+    providers_used: list[str] = Field(default_factory=list)
+    cn_stock_count: int = 0
+    cn_etf_count: int = 0
+    us_symbol_count: int = 0
+    bars_added: int = 0
+    bars_total: int = 0
+    intraday_60m_rows: int = 0
+    pit_financial_rows: int = 0
+    qa_status: Literal["pass", "warn", "fail", "skipped"] = "skipped"
+    disk_mb: float = 0.0
+    gc_removed_snapshots: list[str] = Field(default_factory=list)
+    duration_sec: float = 0.0
+    warnings: list[str] = Field(default_factory=list)
+    reason: str = ""
+
+
+class StrategyQualificationReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    strategy_id: str
+    name: str
+    family: str
+    universe_id: str
+    granularity: str = "1d"
+    rebalance_cadence: str
+    is_start: date
+    is_end: date
+    prefix_invariance_passed: bool
+    prefix_max_abs_diff: float
+    prefix_dates_tested: int
+    buy_fill_rate_pct: float
+    unbuyable_limit_up_count: int = 0
+    unsellable_limit_down_count: int = 0
+    is_ann_return_pct: float
+    is_benchmark_ann_pct: float = 0.0
+    is_excess_ann_pct: float = 0.0
+    is_sharpe: float
+    is_sortino: float = 0.0
+    is_max_dd_pct: float
+    is_calmar: float
+    is_win_rate_pct: float
+    is_turnover_ann: float
+    cpcv_pbo: float
+    dsr: float
+    vwap_stress_sharpe: float
+    param_perturbation_min_ratio: float
+    qualified: bool
+    rejection_reasons: list[str] = Field(default_factory=list)
+    math_formula: str = ""
+    indicator_rules: list[str] = Field(default_factory=list)
+
+
+class PaperStrategySpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    strategy_id: str
+    name: str
+    family: str
+    description: str
+    universe_id: str
+    asset_class: Literal["CN_ETF", "CN_STOCK", "CN_MULTI", "US_EQ"]
+    granularity: str = "1d"
+    rebalance_cadence: str
+    initial_capital: float = 1_000_000.0
+    start_date: date = date(2026, 2, 2)
+    params: dict[str, Any] = Field(default_factory=dict)
+    indicator_summary: str = ""
+    execution_rules: str = ""
+    math_derivation: str = ""
+    qualification: StrategyQualificationReport | None = None
+    active: bool = True
+
+
+class PaperPositionRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    strategy_id: str
+    as_of_date: date
+    symbol: str
+    name: str
+    asset_type: Literal["ETF", "STOCK"]
+    shares: int
+    avg_cost: float
+    close_price: float
+    prev_close: float
+    market_value: float
+    weight_pct: float
+    daily_pnl: float
+    daily_return_pct: float
+    unrealized_pnl: float
+    unrealized_return_pct: float
+    entry_date: date
+    holding_days: int
+    stop_loss_price: float | None = None
+    take_profit_price: float | None = None
+    signal_score: float = 0.0
+
+
+class PaperOrderRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: str
+    strategy_id: str
+    signal_date: date
+    exec_date: date
+    symbol: str
+    name: str
+    asset_type: Literal["ETF", "STOCK"]
+    side: Literal["BUY", "SELL"]
+    target_shares: int
+    filled_shares: int
+    ref_close: float
+    limit_guard_price: float | None = None
+    exec_price: float | None = None
+    notional: float = 0.0
+    commission: float = 0.0
+    stamp_duty: float = 0.0
+    slippage_cost: float = 0.0
+    total_cost: float = 0.0
+    realized_pnl: float = 0.0
+    status: Literal[
+        "FILLED",
+        "REJECTED_LIMIT_UP",
+        "DEFERRED_LIMIT_DOWN",
+        "REJECTED_SUSPENDED",
+        "REJECTED_LIQUIDITY",
+        "REJECTED_LIMIT_GUARD",
+        "SKIPPED_T1",
+    ]
+    reason: str = ""
+    indicators: dict[str, Any] = Field(default_factory=dict)
+
+
+class PaperDailyNavRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    strategy_id: str
+    trade_date: date
+    nav: float
+    cash: float
+    market_value: float
+    daily_pnl: float
+    daily_return_pct: float
+    cum_pnl: float
+    cum_return_pct: float
+    benchmark_return_pct: float = 0.0
+    excess_return_pct: float = 0.0
+    drawdown_pct: float
+    positions_count: int
+    turnover_pct: float = 0.0
+    trades_filled: int = 0
+    trades_rejected: int = 0
+    buy_fill_rate_pct: float = 100.0
+    realized_pnl_cum: float = 0.0
+    unrealized_pnl: float = 0.0
+
+
+class PaperPnlRankingItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rank: int
+    scope: Literal["strategy", "position_daily", "position_cum", "symbol_daily", "symbol_cum"]
+    direction: Literal["gain", "loss", "all"] = "all"
+    strategy_id: str
+    strategy_name: str
+    symbol: str | None = None
+    name: str
+    asset_type: Literal["ETF", "STOCK", "STRATEGY"] = "STRATEGY"
+    trade_date: date
+    daily_pnl: float
+    daily_return_pct: float
+    cum_pnl: float
+    cum_return_pct: float
+    realized_pnl: float = 0.0
+    unrealized_pnl: float = 0.0
+    market_value: float = 0.0
+    weight_pct: float = 0.0
+    sharpe: float | None = None
+    max_dd_pct: float | None = None
+    win_rate_pct: float | None = None
+    buy_fill_rate_pct: float | None = None
+    status_tag: str = "ACTIVE"
+
+
+class PaperDailySignalItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    strategy_id: str
+    strategy_name: str
+    signal_date: date
+    expected_exec_date: date
+    symbol: str
+    name: str
+    asset_type: Literal["ETF", "STOCK"]
+    action: Literal["BUY", "SELL", "HOLD"]
+    target_weight_pct: float
+    current_weight_pct: float = 0.0
+    ref_close: float
+    limit_guard_price: float | None = None
+    stop_loss_price: float | None = None
+    take_profit_price: float | None = None
+    expected_buyability_pct: float = 99.0
+    adv_20d_mn: float = 0.0
+    score: float = 0.0
+    indicator_readings: dict[str, float] = Field(default_factory=dict)
+    rationale: str = ""
+
+
+class PaperStrategyOverview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    spec: PaperStrategySpec
+    as_of_date: date
+    nav: float
+    initial_capital: float
+    daily_pnl: float
+    daily_return_pct: float
+    cum_pnl: float
+    cum_return_pct: float
+    ann_return_pct: float
+    sharpe: float
+    max_dd_pct: float
+    win_rate_pct: float
+    realized_pnl: float
+    unrealized_pnl: float
+    positions_count: int
+    cash_pct: float
+    buy_fill_rate_pct: float
+    total_orders: int
+    filled_orders: int
+    rejected_orders: int
+    recent_5d_return_pct: float = 0.0
+    recent_20d_return_pct: float = 0.0
+    rank_by_cum_pnl: int = 0
+    rank_by_daily_pnl: int = 0
+
+
+class PaperStrategyDetailResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    overview: PaperStrategyOverview
+    nav_series: list[PaperDailyNavRecord]
+    positions: list[PaperPositionRecord]
+    orders: list[PaperOrderRecord]
+    next_signals: list[PaperDailySignalItem]
+    position_gainers: list[PaperPnlRankingItem]
+    position_losers: list[PaperPnlRankingItem]
+
+
+class PaperDashboardResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    as_of_date: date
+    snapshot_id: str
+    sim_start_date: date
+    total_initial_capital: float
+    total_nav: float
+    total_daily_pnl: float
+    total_daily_return_pct: float
+    total_cum_pnl: float
+    total_cum_return_pct: float
+    overall_buy_fill_rate_pct: float
+    strategies: list[PaperStrategyOverview]
+    strategy_ranking_daily: list[PaperPnlRankingItem]
+    strategy_ranking_cum: list[PaperPnlRankingItem]
+    position_daily_gainers: list[PaperPnlRankingItem]
+    position_daily_losers: list[PaperPnlRankingItem]
+    position_cum_gainers: list[PaperPnlRankingItem]
+    position_cum_losers: list[PaperPnlRankingItem]
+    actionable_signals: list[PaperDailySignalItem]
+    equity_curves: dict[str, list[dict[str, Any]]]
+    recent_orders: list[PaperOrderRecord]
+    disk_budget: DiskBudgetReport | None = None

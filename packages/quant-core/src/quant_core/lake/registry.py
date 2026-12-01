@@ -594,6 +594,11 @@ class QuantRegistry:
             ).fetchall()
             return [self._row_to_snapshot(r) for r in rows]
 
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM snapshots WHERE snapshot_id = ?", (snapshot_id,))
+            conn.execute("DELETE FROM qa_runs WHERE snapshot_id = ?", (snapshot_id,))
+
     # ------------------------------------------------------------------
     # Experiments (V2 preserved 100%)
     # ------------------------------------------------------------------

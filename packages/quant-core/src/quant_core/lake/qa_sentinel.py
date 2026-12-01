@@ -69,8 +69,10 @@ def get_expected_price_limit_pct(
         return None
     if b_val == BoardType.BSE.value:
         return 0.30
-    if b_val in (BoardType.CHINEXT.value, BoardType.STAR.value):
+    if b_val in (BoardType.CHINEXT.value, BoardType.STAR.value, BoardType.ETF_20.value):
         return 0.20
+    if b_val == BoardType.ETF.value:
+        return 0.10
     if b_val == BoardType.MAIN.value:
         if is_st:
             return 0.10 if trade_date >= ST_MAIN_RULE_CHANGE_DATE else 0.05
@@ -573,10 +575,12 @@ def _check_7_price_limit_consistency(
             violations.append((sym, f"{t_date}: missing CN_A price limit"))
             continue
 
-        exp_up = round_tick_half_up(pre_close * (1.0 + expected_pct))
-        exp_dn = round_tick_half_up(pre_close * (1.0 - expected_pct))
+        tick = "0.001" if board in (BoardType.ETF.value, BoardType.ETF_20.value) else "0.01"
+        tol = 0.005 if tick == "0.001" else 0.015
+        exp_up = round_tick_half_up(pre_close * (1.0 + expected_pct), tick=tick)
+        exp_dn = round_tick_half_up(pre_close * (1.0 - expected_pct), tick=tick)
 
-        if abs(float(up_lim) - exp_up) > 0.015 or abs(float(dn_lim) - exp_dn) > 0.015:
+        if abs(float(up_lim) - exp_up) > tol or abs(float(dn_lim) - exp_dn) > tol:
             violations.append(
                 (
                     sym,
@@ -591,7 +595,7 @@ def _check_7_price_limit_consistency(
         if not bool(row["is_suspended"]):
             high = float(row["high"])
             low = float(row["low"])
-            if high > float(up_lim) + 0.015 or low < float(dn_lim) - 0.015:
+            if high > float(up_lim) + tol or low < float(dn_lim) - tol:
                 violations.append(
                     (sym, f"{t_date}: OHLC [{low},{high}] breached limits [{dn_lim},{up_lim}]")
                 )

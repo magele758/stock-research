@@ -1,0 +1,12 @@
+[Unit]
+Description=QuantLab daily sync timer (A-share 16:20 CST, US close 06:30 CST)
+
+[Timer]
+Unit=quantlab-daily-sync.service
+OnCalendar=Mon..Fri *-*-* 16:20:00 Asia/Shanghai
+OnCalendar=Tue..Sat *-*-* 06:30:00 Asia/Shanghai
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

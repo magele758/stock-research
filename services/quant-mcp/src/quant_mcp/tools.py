@@ -1,4 +1,4 @@
-"""The 21 `quant_*` tool implementations (13 V2.0 + 8 V3.0).
+"""The 24 `quant_*` tool implementations (13 V2.0 + 8 V3.0 + 3 V4.0).
 
 Each `tool_*` returns the serialized McpEnvelope text (<= 8 KiB). Heavy payloads are written
 to artifacts and referenced via `quant-artifact://...`. No tool places orders or talks to brokers.
@@ -972,3 +972,173 @@ def tool_publish_research_finding(
         return env.model_copy(update={"status": "ok" if det.status != "FAILED" else "degraded"}), full
 
     return run_tool("quant_publish_research_finding", impl)
+
+
+# ===========================================================================
+# V4.0 tools (22-24): paper leaderboard, paper signals, free-market sync
+# ===========================================================================
+
+
+def _top_readings(readings: dict[str, Any] | None, n: int = 4) -> dict[str, float]:
+    items: list[tuple[str, float]] = []
+    for key, value in (readings or {}).items():
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number != number:  # NaN
+            continue
+        items.append((str(key), number))
+    items.sort(key=lambda pair: abs(pair[1]), reverse=True)
+    return {key: round(value, 6) for key, value in items[:n]}
+
+
+def _budget_summary() -> dict[str, Any]:
+    try:
+        report = service.disk_budget()
+    except Exception as exc:  # noqa: BLE001 - budget is attached best-effort
+        return {"available": False, "reason": f"{type(exc).__name__}: {exc}"[:200]}
+    data = report.model_dump(mode="json")
+    data.pop("lake_root", None)  # absolute lake path stays off the model-facing summary
+    data["available"] = True
+    return data
+
+
+def tool_paper_leaderboard(as_of_date: str | None = None, top_n: int = 10) -> str:
+    def impl(rid: str) -> Result:
+        sid, as_of = _snap(None)
+        n = max(1, min(int(top_n), 100))
+        dash = service.paper_dashboard(_d(as_of_date), n)
+        full = dash.model_dump(mode="json")
+        budget = full.get("disk_budget")
+        if isinstance(budget, dict):
+            full["disk_budget"] = {k: v for k, v in budget.items() if k != "lake_root"}
+        art = E.spill_json(rid, "paper_dashboard", full)
+
+        def _rank(rows: list[Any], limit: int = 5) -> list[dict[str, Any]]:
+            out = []
+            for row in rows[:limit]:
+                out.append({
+                    "rank": row.rank,
+                    "strategy_id": row.strategy_id,
+                    "name": row.name,
+                    "symbol": row.symbol,
+                    "daily_pnl": row.daily_pnl,
+                    "cum_pnl": row.cum_pnl,
+                    "cum_return_pct": row.cum_return_pct,
+                })
+            return out
+
+        strategies = [
+            {
+                "strategy_id": item.spec.strategy_id,
+                "name": item.spec.name,
+                "nav": item.nav,
+                "daily_pnl": item.daily_pnl,
+                "cum_return_since_feb_2026_pct": item.cum_return_pct,
+                "sharpe": item.sharpe,
+                "max_dd_pct": item.max_dd_pct,
+                "buy_fill_rate_pct": item.buy_fill_rate_pct,
+            }
+            for item in dash.strategies[:8]
+        ]
+        summary = {
+            "as_of_date": dash.as_of_date.isoformat(),
+            "snapshot_id": dash.snapshot_id,
+            "strategy_count": len(dash.strategies),
+            "total_nav": dash.total_nav,
+            "total_daily_pnl": dash.total_daily_pnl,
+            "total_cum_return_pct": dash.total_cum_return_pct,
+            "overall_buy_fill_rate_pct": dash.overall_buy_fill_rate_pct,
+            "strategies": strategies,
+            "daily_gainers": _rank(dash.position_daily_gainers),
+            "daily_losers": _rank(dash.position_daily_losers),
+            "cum_gainers": _rank(dash.position_cum_gainers),
+            "cum_losers": _rank(dash.position_cum_losers),
+        }
+        if not dash.strategies:
+            summary["note"] = "no paper NAV yet"
+        return (
+            E.ok_envelope(rid, snapshot_id=sid, as_of=dash.as_of_date.isoformat(), summary=summary, artifact=art),
+            full,
+        )
+
+    return run_tool("quant_paper_leaderboard", impl)
+
+
+def tool_paper_signals(strategy_id: str | None = None, action: str | None = None) -> str:
+    def impl(rid: str) -> Result:
+        sid, as_of = _snap(None)
+        payload = service.paper_signals(strategy_id, action)
+        art = E.spill_json(rid, "paper_signals", payload)
+        rows = []
+        for row in payload["signals"][:12]:
+            rows.append({
+                "strategy_id": row["strategy_id"],
+                "symbol": row["symbol"],
+                "name": row["name"],
+                "action": row["action"],
+                "target_weight_pct": row["target_weight_pct"],
+                "ref_close": row["ref_close"],
+                "limit_guard_price": row.get("limit_guard_price"),
+                "stop_loss_price": row.get("stop_loss_price"),
+                "expected_buyability_pct": row.get("expected_buyability_pct"),
+                "indicators": _top_readings(row.get("indicator_readings")),
+                "rationale": row.get("rationale") or "",
+            })
+        summary = {"count": payload["count"], "strategy_id": strategy_id, "action": action, "signals": rows}
+        return (
+            E.ok_envelope(
+                rid, snapshot_id=sid, as_of=as_of, summary=summary,
+                preview=rows[: E.PREVIEW_MAX_ROWS], artifact=art,
+            ),
+            payload,
+        )
+
+    return run_tool("quant_paper_signals", impl)
+
+
+def tool_sync_market_data(
+    provider: str = "free_market",
+    mode: str = "check",
+    start_date: str = "2024-02-01",
+    include_intraday_60m: bool = False,
+) -> str:
+    def impl(rid: str) -> Result:
+        sid, as_of = _snap(None)
+        parsed = _d(start_date) or date(2024, 2, 1)
+        try:
+            result = service.data_sync(
+                provider,
+                mode,
+                start_date=parsed,
+                include_intraday_60m=bool(include_intraday_60m),
+            )
+        except Exception as exc:  # noqa: BLE001 - surface the failure inside a degraded envelope
+            result = {
+                "provider": provider.lower(),
+                "mode": mode,
+                "status": "failed",
+                "reason": f"{type(exc).__name__}: {exc}"[:400],
+                "synthetic_fallback": False,
+            }
+        budget = _budget_summary()
+        full = {"sync": result, "disk_budget": budget}
+        art = E.spill_json(rid, "market_sync", full)
+        summary = {
+            "provider": result.get("provider", provider),
+            "mode": result.get("mode", mode),
+            "status": result.get("status"),
+            "reason": result.get("reason", ""),
+            "snapshot_id": result.get("snapshot_id") or result.get("latest_snapshot_id") or sid,
+            "bars_added": result.get("bars_added"),
+            "bars_total": result.get("bars_total"),
+            "qa_status": result.get("qa_status"),
+            "synthetic_fallback": result.get("synthetic_fallback", False),
+            "warnings": (result.get("warnings") or [])[:5],
+            "disk_budget": budget,
+        }
+        status = "ok" if result.get("status") == "ok" else "degraded"
+        return E.ok_envelope(rid, snapshot_id=sid, as_of=as_of, summary=summary, artifact=art, status=status), full
+
+    return run_tool("quant_sync_market_data", impl)

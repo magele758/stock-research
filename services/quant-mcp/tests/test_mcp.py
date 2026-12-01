@@ -1,4 +1,4 @@
-"""MCP contract tests: 21 tools (13 V2.0 + 8 V3.0), McpEnvelope validity, strict <= 8,192-byte responses,
+"""MCP contract tests: 24 tools (13 V2.0 + 8 V3.0 + 3 V4.0), McpEnvelope validity, strict <= 8,192-byte responses,
 async fast-accept, Bearer guard, stdio transport and the Agent Home registration dry run."""
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ V3_TOOLS = [
     "quant_dispatch_research", "quant_get_research_study", "quant_list_research_studies",
     "quant_publish_research_finding",
 ]
+V4_TOOLS = ["quant_paper_leaderboard", "quant_paper_signals", "quant_sync_market_data"]
 # tool / path words that must never appear (read-only research surface)
 FORBIDDEN = re.compile(r"order|broker|execut|trade|position|account|buy|sell|ctp|qmt|place", re.IGNORECASE)
 
@@ -62,6 +63,11 @@ CALLS: dict[str, dict] = {
     "quant_list_research_studies": {"view": "studies"},
     "quant_publish_research_finding": {"candidate_expression": "-close.pct_change(7)", "study_id": None,
                                        "worker_claimed_metrics": {"rank_ic_mean": 0.9}},
+    # V4. Legacy provider keeps the contract sweep off the public network.
+    "quant_paper_leaderboard": {"top_n": 5},
+    "quant_paper_signals": {},
+    "quant_sync_market_data": {"provider": "tushare", "mode": "check", "start_date": "2024-02-01",
+                                "include_intraday_60m": False},
 }
 
 
@@ -98,14 +104,14 @@ def call(name: str, args: dict | None = None) -> tuple[str, McpEnvelope]:
 # ---------------------------------------------------------------------------
 
 
-def test_exactly_21_quant_tools_registered_with_schemas(env):
+def test_exactly_24_quant_tools_registered_with_schemas(env):
     async def go():
         async with Client(build_server()) as c:
             return (await c.list_tools()).tools
 
     tools = anyio.run(go)
     names = [t.name for t in tools]
-    assert sorted(names) == sorted(MCP_TOOL_NAMES) and len(names) == 21 == len(set(names))
+    assert sorted(names) == sorted(MCP_TOOL_NAMES) and len(names) == 24 == len(set(names))
     assert all(n.startswith("quant_") for n in names)
     for t in tools:
         assert t.input_schema["type"] == "object" and t.description
@@ -113,7 +119,8 @@ def test_exactly_21_quant_tools_registered_with_schemas(env):
     # no forbidden words in any argument name either
     assert not [(t.name, k) for t in tools for k in t.input_schema.get("properties", {}) if FORBIDDEN.search(k)]
     assert [n for n, _, _ in _REGISTRY] == MCP_TOOL_NAMES  # registry / catalog 100% in sync, same order
-    assert MCP_TOOL_NAMES[13:] == V3_TOOLS
+    assert MCP_TOOL_NAMES[13:21] == V3_TOOLS
+    assert MCP_TOOL_NAMES[21:] == V4_TOOLS
     props = {t.name: t.input_schema["properties"] for t in tools}
     assert {"query_or_term_id", "category", "context_values"} <= set(props["quant_glossary_lookup"])
     assert {"factor_id", "expression", "experiment_id", "universe_id", "trial_count_m", "bootstrap_b", "snapshot_id",
@@ -122,6 +129,9 @@ def test_exactly_21_quant_tools_registered_with_schemas(env):
             "allow_duplicate", "async_mode", "job_id"} <= set(props["quant_dispatch_research"])
     assert {"candidate_expression", "worker_cluster_id", "worker_claimed_metrics", "notes"} <= set(
         props["quant_publish_research_finding"])
+    assert {"as_of_date", "top_n"} <= set(props["quant_paper_leaderboard"])
+    assert {"strategy_id", "action"} <= set(props["quant_paper_signals"])
+    assert {"provider", "mode", "start_date", "include_intraday_60m"} <= set(props["quant_sync_market_data"])
 
 
 def test_all_tools_return_valid_envelope_within_8kib(env):
@@ -155,7 +165,7 @@ def test_all_tools_return_valid_envelope_within_8kib(env):
             assert envl.snapshot_id == fakes.SNAP_ID, name
             assert envl.provenance and envl.provenance.snapshot_id == fakes.SNAP_ID
         assert json.loads(text)  # strictly valid JSON
-    assert max(sizes.values()) <= MAX and len(sizes) == 21
+    assert max(sizes.values()) <= MAX and len(sizes) == 24
 
 
 def test_heavy_results_go_to_artifacts(env):
@@ -433,9 +443,67 @@ def test_tool_call_stats_feed_api_catalog(env):
     call("quant_glossary_lookup", {"query_or_term_id": "zzz-nothing"})
     call("quant_list_research_studies", {"view": "clusters"})
     tools = {t["name"]: t for t in service.mcp_catalog()["tools"]}
-    assert len(tools) == 21
+    assert len(tools) == 24
     assert tools["quant_glossary_lookup"]["calls"] == 2 and tools["quant_glossary_lookup"]["errors"] == 1
     assert tools["quant_list_research_studies"]["calls"] == 1 and tools["quant_list_research_studies"]["avg_ms"] is not None
+
+
+def test_v4_paper_tools_and_mocked_market_sync(env, monkeypatch):
+    from datetime import date
+
+    from quant_core.schemas import DiskBudgetReport, MarketSyncResult
+
+    text, board = call("quant_paper_leaderboard", {"top_n": 5})
+    assert len(text.encode()) <= MAX
+    assert board.status == "ok" and board.snapshot_id == fakes.SNAP_ID
+    assert board.summary["strategy_count"] == 0 and board.summary["total_nav"] == 0.0
+    assert board.summary["note"] == "no paper NAV yet"
+    assert board.artifact and board.artifact.uri.startswith("quant-artifact://")
+
+    text, signals = call("quant_paper_signals", {})
+    assert len(text.encode()) <= MAX
+    assert signals.status == "ok" and signals.summary["count"] == 0 and signals.snapshot_id == fakes.SNAP_ID
+
+    report = DiskBudgetReport(
+        lake_root="data/quant-lake",
+        lake_size_mb=1.5,
+        raw_cache_mb=0.2,
+        canonical_mb=0.4,
+        state_db_mb=0.1,
+        snapshot_count=1,
+        disk_free_gb=20.0,
+        disk_total_gb=100.0,
+        projected_annual_mb=30.0,
+        retention_policy="retain_daily=14,retain_monthly=12",
+        within_budget=True,
+        recommendation="fits",
+    )
+
+    def fake_sync(lake, req=None, **kwargs):
+        assert req is not None and req.mode == "check" and req.include_intraday_60m is False
+        assert req.start_date == date(2024, 2, 1)
+        return MarketSyncResult(
+            status="ok",
+            mode=req.mode,
+            start_date=req.start_date,
+            end_date=req.end_date or date(2024, 2, 2),
+            snapshot_id=fakes.SNAP_ID,
+            reason="mocked",
+            bars_added=4,
+        )
+
+    monkeypatch.setattr("quant_core.lake.sync_pipeline.run_market_sync", fake_sync)
+    monkeypatch.setattr("quant_api.service.disk_budget", lambda: report)
+    text, synced = call("quant_sync_market_data", {
+        "provider": "free_market", "mode": "check", "start_date": "2024-02-01", "include_intraday_60m": False,
+    })
+    assert len(text.encode()) <= MAX
+    assert synced.status == "ok" and synced.snapshot_id == fakes.SNAP_ID
+    assert synced.summary["status"] == "ok" and synced.summary["bars_added"] == 4
+    assert synced.summary["synthetic_fallback"] is False
+    assert synced.summary["disk_budget"]["within_budget"] is True
+    assert synced.summary["disk_budget"]["lake_size_mb"] == 1.5
+    assert "lake_root" not in synced.summary["disk_budget"]
 
 
 # --- envelope size guard ------------------------------------------------------------------------
@@ -587,7 +655,7 @@ def test_skill_md_documents_v3_gates_and_workflows():
     for heading in ("专业术语与实时指标深度解读", "数学推演与形式化证明铁律", "开发集群调度研究与零信任复算写回",
                     "研究血缘树与墓碑库查重", "INSTITUTIONAL_GATES"):
         assert heading in skill, heading
-    for tool in MCP_TOOL_NAMES[13:]:
+    for tool in MCP_TOOL_NAMES[13:21]:
         assert tool in skill, tool
     from quant_core.schemas import INSTITUTIONAL_GATES as G
 

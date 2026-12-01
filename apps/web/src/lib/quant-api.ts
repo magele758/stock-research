@@ -16,12 +16,18 @@ import type {
   DataHealthReport,
   DataSyncRequest,
   DatasetSnapshot,
+  DiskBudgetReport,
   ExperimentRecord,
   FactorCatalogItem,
   FactorEvalRequest,
   FactorEvalResult,
+  FreeMarketSyncRequest,
+  MarketSyncResult,
   McpCatalog,
   McpToolStatus,
+  PaperDashboardResponse,
+  PaperStepSummary,
+  PaperStrategyDetailResponse,
   PortfolioOptRequest,
   PortfolioOptResult,
   ShadowDriftResult
@@ -291,7 +297,30 @@ export const quantApi = {
   shadowDrift: (q: { universe_id: string; shadow_portfolio_id?: string; window_days?: number; snapshot_id?: string | null }, signal?: AbortSignal) =>
     quantRequest<ShadowDriftResult>('/shadow/drift', { signal, query: q, timeoutMs: 30_000 }),
 
-  mcpCatalog: async (signal?: AbortSignal) => normalizeMcpCatalog(await quantRequest<unknown>('/mcp/catalog', { signal, timeoutMs: 8_000 }))
+  mcpCatalog: async (signal?: AbortSignal) => normalizeMcpCatalog(await quantRequest<unknown>('/mcp/catalog', { signal, timeoutMs: 8_000 })),
+
+  diskBudget: (signal?: AbortSignal) => quantRequest<DiskBudgetReport>('/data/disk-budget', { signal, timeoutMs: 20_000 }),
+
+  /** Real free-market incremental/full/check sync. Body is exactly `{ provider, mode }`. */
+  freeMarketSync: (req: Partial<FreeMarketSyncRequest> = {}, signal?: AbortSignal) =>
+    quantRequest<MarketSyncResult>('/data/sync', {
+      method: 'POST',
+      body: { provider: req.provider ?? 'free_market', mode: req.mode ?? 'incremental' } satisfies FreeMarketSyncRequest,
+      signal,
+      timeoutMs: 180_000
+    }),
+
+  paperDashboard: (q: { as_of_date?: string | null; top_n?: number } = {}, signal?: AbortSignal) =>
+    quantRequest<PaperDashboardResponse>('/paper/dashboard', {
+      signal,
+      query: { as_of_date: q.as_of_date, top_n: q.top_n ?? 15 },
+      timeoutMs: 30_000
+    }),
+
+  paperStrategy: (strategyId: string, signal?: AbortSignal) =>
+    quantRequest<PaperStrategyDetailResponse>(`/paper/strategies/${encodeURIComponent(strategyId)}`, { signal, timeoutMs: 30_000 }),
+
+  paperStep: (signal?: AbortSignal) => quantRequest<PaperStepSummary>('/paper/step', { method: 'POST', body: {}, signal, timeoutMs: 180_000 })
 };
 
 export type QuantApi = typeof quantApi;

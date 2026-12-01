@@ -408,9 +408,9 @@ def test_shadow_is_read_only_signal_export(client):
     assert client.get("/api/v1/shadow/drift?window_days=1").status_code == 422
 
 
-def test_mcp_catalog_lists_21_tools(client):
+def test_mcp_catalog_lists_24_tools(client):
     c = client.get("/api/v1/mcp/catalog").json()
-    assert c["count"] == 21 and [t["name"] for t in c["tools"]] == MCP_TOOL_NAMES
+    assert c["count"] == 24 and [t["name"] for t in c["tools"]] == MCP_TOOL_NAMES
     assert not [t["name"] for t in c["tools"] if FORBIDDEN.search(t["name"].replace("backtest", ""))]
     assert all(t["calls"] == 0 and t["status"] == "ready" for t in c["tools"])
     assert c["server"]["max_response_bytes"] == 8192
@@ -1131,9 +1131,10 @@ def test_v3_routes_registered_get_post_only_and_forbidden_words_absent(client, v
 
 def test_v3_mcp_tool_call_stats_endpoint_lists_new_tools(client, v3):
     names = [t["name"] for t in client.get("/api/v1/mcp/catalog").json()["tools"]]
-    assert names[13:] == ["quant_glossary_lookup", "quant_formal_verify", "quant_regime_analysis", "quant_capacity_analysis",
-                          "quant_dispatch_research", "quant_get_research_study", "quant_list_research_studies",
-                          "quant_publish_research_finding"]
+    assert names[13:21] == ["quant_glossary_lookup", "quant_formal_verify", "quant_regime_analysis", "quant_capacity_analysis",
+                            "quant_dispatch_research", "quant_get_research_study", "quant_list_research_studies",
+                            "quant_publish_research_finding"]
+    assert names[21:] == ["quant_paper_leaderboard", "quant_paper_signals", "quant_sync_market_data"]
 
 
 def test_v3_service_sources_have_no_personal_paths_ips_or_secrets():
@@ -1143,6 +1144,7 @@ def test_v3_service_sources_have_no_personal_paths_ips_or_secrets():
         "services/quant-api/src/quant_api/catalog.py", "services/quant-api/src/quant_api/main.py",
         "services/quant-mcp/src/quant_mcp/server.py", "services/quant-mcp/src/quant_mcp/tools.py",
         "services/quant-mcp/skills/quant-lead/SKILL.md", "scripts/register_agent_home.mjs",
+        "services/quant-api/tests/test_paper_api.py",
     ]
     pats = [r"/Users/", r"/home/\w+", r"C:\\\\Users", r"\.ts\.net\b",
             r"\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b)\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b",

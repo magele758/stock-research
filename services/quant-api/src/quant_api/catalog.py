@@ -1,4 +1,4 @@
-"""Static catalog of the 21 `quant_*` MCP tools: 13 V2.0 + 8 V3.0 (single source for API + MCP)."""
+"""Static catalog of the 24 `quant_*` MCP tools: 13 V2.0 + 8 V3.0 + 3 V4.0 (single source for API + MCP)."""
 
 from __future__ import annotations
 
@@ -25,6 +25,10 @@ MCP_TOOLS: list[dict[str, str]] = [
     {"name": "quant_get_research_study", "domain": "Q7", "mode": "sync", "approval": "never", "rest": "GET /api/v1/research/studies/{study_id}"},
     {"name": "quant_list_research_studies", "domain": "Q7", "mode": "sync", "approval": "never", "rest": "GET /api/v1/research/studies"},
     {"name": "quant_publish_research_finding", "domain": "Q7", "mode": "sync", "approval": "always", "rest": "POST /api/v1/research/studies/{study_id}/publish"},
+    # --- V4.0 paper leaderboard + free-market sync (read-only signals; no broker) ---
+    {"name": "quant_paper_leaderboard", "domain": "Q6", "mode": "sync", "approval": "never", "rest": "GET /api/v1/paper/dashboard"},
+    {"name": "quant_paper_signals", "domain": "Q6", "mode": "sync", "approval": "never", "rest": "GET /api/v1/paper/signals"},
+    {"name": "quant_sync_market_data", "domain": "Q1", "mode": "sync", "approval": "always", "rest": "POST /api/v1/data/sync"},
 ]
 
 MCP_TOOL_NAMES: list[str] = [t["name"] for t in MCP_TOOLS]

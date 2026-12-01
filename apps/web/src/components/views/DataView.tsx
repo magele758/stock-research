@@ -4,9 +4,9 @@ import { useState } from 'react';
 import { Icon } from '@/components/icons';
 import { TermTip } from '@/components/glossary/TermTip';
 import { ApiNotice, DataSlot, Kpi, Panel, Seg, SolveMeta, Tag, ViewHeader, triTone, type Tone } from '@/components/ui';
-import { fmtAge, fmtMb, fmtMs, fmtTs, isNum, pct, shortHash, sum, thou } from '@/lib/format';
+import { fmtAge, fmtMb, fmtMs, fmtTs, fx, isNum, pct, shortHash, sum, thou } from '@/lib/format';
 import { quantApi, QuantApiError } from '@/lib/quant-api';
-import type { DataHealthReport, DataSyncRequest, McpToolStatus, QualityCheckItem, SyncProvider } from '@/lib/types';
+import type { DataHealthReport, DataSyncRequest, DiskBudgetReport, MarketSyncResult, McpToolStatus, QualityCheckItem, SyncProvider } from '@/lib/types';
 import { useApi } from '@/lib/use-api';
 import { usePublishMetrics, useWorkbench } from '@/lib/workbench';
 
@@ -187,6 +187,141 @@ function p95Bar(ms: number | undefined) {
   return <span className="bar-in" style={{ width: w, background: ms > 60000 ? 'var(--warn)' : 'var(--sig)' }} />;
 }
 
+function FreeMarketPanel({ apiOnline, onSynced }: { apiOnline: boolean; onSynced: () => void }) {
+  const budget = useApi<DiskBudgetReport>(apiOnline ? 'disk-budget' : null, (s) => quantApi.diskBudget(s));
+  const [syncing, setSyncing] = useState(false);
+  const [result, setResult] = useState<{ ms: number; body?: MarketSyncResult; error?: Error } | null>(null);
+  const b = budget.data;
+  const body = result?.body;
+
+  const run = async () => {
+    setSyncing(true);
+    const t0 = performance.now();
+    try {
+      const res = await quantApi.freeMarketSync({ provider: 'free_market', mode: 'incremental' });
+      setResult({ ms: performance.now() - t0, body: res });
+      budget.reload();
+      onSynced();
+    } catch (err) {
+      setResult({ ms: performance.now() - t0, error: err instanceof Error ? err : new Error(String(err)) });
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const cov = (v: number | undefined) => (isNum(v) ? thou(v) : '—');
+
+  return (
+    <Panel
+      title="真实免费行情同步 · Disk Budget"
+      prd="V4"
+      sub="free_market · CN Stocks / ETFs / US Core"
+      busy={budget.loading && !!b}
+      tools={
+        <>
+          <SolveMeta loading={budget.loading} elapsedMs={budget.elapsedMs} />
+          <Tag tone="info">POST /data/sync</Tag>
+          <button type="button" className="btn pri" disabled={!apiOnline || syncing} onClick={run}>
+            {syncing ? <i className="spin" /> : <Icon name="sync" size={11} />}
+            一键增量同步
+          </button>
+        </>
+      }
+    >
+      {result?.error ? (
+        <div className="notice" style={{ marginBottom: 8 }}>
+          <Icon name="warn" size={14} style={{ color: 'var(--up)', flex: 'none', marginTop: 1 }} />
+          <div style={{ flex: 1 }}>
+            <b>POST /data/sync · free_market · incremental 失败</b> · {result.error.message}
+          </div>
+          <button type="button" className="btn sm" onClick={() => setResult(null)}>
+            关闭
+          </button>
+        </div>
+      ) : null}
+      {body ? (
+        <div className="notice info" style={{ marginBottom: 8 }}>
+          <Icon name="sync" size={14} style={{ color: 'var(--sig)', flex: 'none', marginTop: 1 }} />
+          <div style={{ flex: 1 }}>
+            <b>
+              {body.status ?? (body.ok === true ? 'ok' : 'done')} · {body.mode ?? 'incremental'}
+            </b>
+            <span className="mono c-3"> {fmtMs(result?.ms)}</span>
+            {body.as_of_date ? <span> · as_of {String(body.as_of_date).slice(0, 10)}</span> : null}
+            {body.snapshot_id ? <span className="mono"> · {shortHash(body.snapshot_id, 6)}</span> : null}
+            {body.message ? <div>{body.message}</div> : null}
+            {body.warnings?.length ? <div className="c-warn">{body.warnings.join(' · ')}</div> : null}
+          </div>
+        </div>
+      ) : null}
+
+      <DataSlot height={120} ready={!!b} loading={budget.loading} error={budget.error}>
+        {() => (
+          <>
+            <div className="kpis k4">
+              <Kpi label="湖占用" value={fmtMb(b!.lake_size_mb)} sub={<span>raw {fmtMb(b!.raw_cache_mb)} · canon {fmtMb(b!.canonical_mb)}</span>} />
+              <Kpi label="磁盘剩余" value={`${fx(b!.disk_free_gb, 1)} GB`} sub={<span>共 {fx(b!.disk_total_gb, 1)} GB · db {fmtMb(b!.state_db_mb)}</span>} />
+              <Kpi label="年化投影" value={fmtMb(b!.projected_annual_mb)} sub={<span>{thou(b!.snapshot_count)} snapshots</span>} />
+              <Kpi
+                label="预算"
+                value={b!.within_budget ? <Tag tone="pass">WITHIN</Tag> : <Tag tone="fail">OVER</Tag>}
+                sub={<span>{b!.storage_tier}</span>}
+              />
+            </div>
+            <div className="sigf" style={{ marginTop: 8 }}>
+              <div>
+                <span>lake_root</span>
+                <b title={b!.lake_root}>{b!.lake_root}</b>
+              </div>
+              <div>
+                <span>retention_policy</span>
+                <b title={b!.retention_policy}>{b!.retention_policy || '—'}</b>
+              </div>
+              <div>
+                <span>recommendation</span>
+                <b title={b!.recommendation}>{b!.recommendation || '—'}</b>
+              </div>
+            </div>
+          </>
+        )}
+      </DataSlot>
+
+      <div className="sigf" style={{ marginTop: 8 }}>
+        <div>
+          <span>CN Stocks · A股</span>
+          <b>{cov(body?.cn_stock_count)}</b>
+        </div>
+        <div>
+          <span>CN ETFs · ETF</span>
+          <b>{cov(body?.cn_etf_count)}</b>
+        </div>
+        <div>
+          <span>US Core · 美股核心</span>
+          <b>{cov(body?.us_symbol_count)}</b>
+        </div>
+        <div>
+          <span>bars added / total</span>
+          <b>{body ? `${thou(body.bars_added)} / ${thou(body.bars_total)}` : '—'}</b>
+        </div>
+      </div>
+      {body ? (
+        <div className="solv" style={{ marginTop: 8, flexWrap: 'wrap' }}>
+          providers {(body.providers_used ?? []).join(', ') || body.provider || '—'}
+          {body.qa_status ? ` · QA ${body.qa_status}` : ''}
+          {isNum(body.disk_mb) ? ` · sync ${fmtMb(body.disk_mb)}` : ''}
+          {isNum(body.intraday_60m_rows) ? ` · 60m ${thou(body.intraday_60m_rows)}` : ''}
+          {isNum(body.pit_financial_rows) ? ` · PIT ${thou(body.pit_financial_rows)}` : ''}
+          {body.reason ? ` · ${body.reason}` : ''}
+        </div>
+      ) : (
+        <div className="solv" style={{ marginTop: 8 }}>
+          覆盖数来自 POST /api/v1/data/sync 的真实返回。尚未同步时保持空白，不做估算。
+        </div>
+      )}
+    </Panel>
+  );
+}
+
 export function DataView() {
   const { snapshotId, apiOnline, dock } = useWorkbench();
   const [provider, setProvider] = useState<SyncProvider>('tushare');
@@ -318,6 +453,14 @@ export function DataView() {
           sub={h ? stale.size ? <Tag tone="warn">{stale.size} STALE</Tag> : <Tag tone="pass">0 STALE</Tag> : undefined}
         />
       </div>
+
+      <FreeMarketPanel
+        apiOnline={apiOnline}
+        onSynced={() => {
+          health.reload();
+          snaps.reload();
+        }}
+      />
 
       <Panel
         title="数据集状态矩阵 · A 股 + 美股 US_EQ"

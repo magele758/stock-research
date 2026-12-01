@@ -27,7 +27,8 @@ from . import tools as T
 INSTRUCTIONS = (
     "Pro-Quant V3.0 deterministic quant research tools (PIT data lake, factor lab, CPCV/DSR gate, Barra CNE6, "
     "cvxpy optimizer, A-share microstructure backtest, shadow drift, glossary, formal verification, regime and "
-    "capacity analysis, cluster research ledger; 21 tools). Every response is a McpEnvelope JSON <= 8 KiB; "
+    "capacity analysis, cluster research ledger, paper leaderboard and free-market sync; 24 tools). "
+    "Every response is a McpEnvelope JSON <= 8 KiB; "
     "large tables are returned as quant-artifact:// references. Long jobs: pass async_mode=true and poll by calling "
     "the same tool with job_id. READ-ONLY: no broker connection or order placement exists. Never present outputs as "
     "investment advice."
@@ -78,6 +79,13 @@ _REGISTRY: list[tuple[str, Callable[..., str], str]] = [
      "List research ledger: view=studies|lineage|tombstones|baselines|clusters with query/verdict/parent_study_id filters (limit<=100)."),
     ("quant_publish_research_finding", T.tool_publish_research_finding,
      "Write back an external worker finding. Worker-claimed metrics are never trusted: the server re-runs formal verification before any VERIFIED verdict. Requires approval."),
+    # --- V4.0 ---
+    ("quant_paper_leaderboard", T.tool_paper_leaderboard,
+     "Paper ledger leaderboard for the live simulated strategies: NAV, daily PnL, cumulative return since Feb 2026, Sharpe, max drawdown and fill rate, plus top daily and cumulative gainers and losers. Full dashboard is an artifact."),
+    ("quant_paper_signals", T.tool_paper_signals,
+     "Next-session signal sheet: symbol, name, action, target weight, reference close, limit guard, stop, expected fill chance, top indicator readings and rationale."),
+    ("quant_sync_market_data", T.tool_sync_market_data,
+     "Sync or check free-market (or legacy provider) bars. Returns the sync summary plus the current disk-budget headline. Requires approval. Never fabricates prices."),
 ]
 
 

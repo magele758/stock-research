@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { BarChart } from '@/components/charts/BarChart';
+import { PaperLeaderboardView } from '@/components/paper/PaperLeaderboardView';
 import { ShadowDriftChart } from '@/components/charts/ShadowDriftChart';
 import { Sparkline } from '@/components/charts/Sparkline';
 import { Icon } from '@/components/icons';
@@ -124,7 +125,7 @@ function AuthorityGate({ m }: { m: AuthorityGateManifest }) {
   );
 }
 
-export function ShadowView() {
+function ShadowDriftPane() {
   const { universe, snapshotId, apiOnline, dock } = useWorkbench();
   const [win, setWin] = useState<WindowKey>('60');
   const shadowId = universe === 'CSI500' ? DEFAULT_SHADOW_ID : `SHADOW-${universe}-MAIN`;
@@ -377,6 +378,21 @@ export function ShadowView() {
           )}
         </DataSlot>
       </Panel>
+    </div>
+  );
+}
+
+const SHADOW_PANES: { key: 'paper' | 'shadow'; label: string }[] = [
+  { key: 'paper', label: '模拟交易 · 5策略盈亏榜' },
+  { key: 'shadow', label: '影子漂移 · Perold IS / 权限门' }
+];
+
+export function ShadowView() {
+  const [pane, setPane] = useState<'paper' | 'shadow'>('paper');
+  return (
+    <div className="stack">
+      <Seg value={pane} options={SHADOW_PANES} onChange={setPane} />
+      {pane === 'paper' ? <PaperLeaderboardView /> : <ShadowDriftPane />}
     </div>
   );
 }

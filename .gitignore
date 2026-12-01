@@ -26,6 +26,8 @@ build/
 *.local
 data/quant-lake/
 data/state/
+data/reports/
+data/research_*.parquet
 *.db
 *.db-wal
 *.db-shm
