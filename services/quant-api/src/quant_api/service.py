@@ -1510,6 +1510,9 @@ def _load_paper_bars() -> pl.DataFrame:
     if not frames:
         return pl.DataFrame()
     merged = frames[0] if len(frames) == 1 else pl.concat(frames, how="diagonal_relaxed")
+    from quant_core.paper.engine import ensure_asset_type
+
+    merged = ensure_asset_type(merged)
     if {"symbol", "trade_date"} <= set(merged.columns):
         return merged.unique(subset=["symbol", "trade_date"], keep="last")
     return merged

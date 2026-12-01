@@ -109,11 +109,13 @@ def _load_universes(specs: list[Any]) -> list[str]:
 
 
 def _load_bars(lake: QuantLake, universe_ids: list[str], snapshot_id: str) -> dict[str, pl.DataFrame]:
+    from quant_core.paper.engine import ensure_asset_type
+
     bars: dict[str, pl.DataFrame] = {}
     for universe_id in universe_ids:
         query_universe = "CN_ETF" if universe_id == "CN_ETF_LIQUID" else universe_id
         try:
-            frame = lake.load_bars(query_universe, snapshot_id=snapshot_id)
+            frame = ensure_asset_type(lake.load_bars(query_universe, snapshot_id=snapshot_id))
         except (FileNotFoundError, ValueError) as exc:
             LOG.warning("bars unavailable universe=%s snapshot=%s error=%s", universe_id, snapshot_id, exc)
             frame = pl.DataFrame()

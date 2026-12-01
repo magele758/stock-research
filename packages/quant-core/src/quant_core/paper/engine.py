@@ -118,8 +118,27 @@ def _fresh_state(spec: PaperStrategySpec) -> dict[str, Any]:
     }
 
 
+def ensure_asset_type(bars: pl.DataFrame) -> pl.DataFrame:
+    """Guarantee a canonical ``asset_type`` ('ETF' | 'STOCK') column on QuantLake bar frames."""
+    if bars.is_empty() or "asset_type" in bars.columns:
+        return bars
+    conds: list[pl.Expr] = []
+    if "board" in bars.columns:
+        conds.append(pl.col("board").cast(pl.Utf8).fill_null("").str.to_uppercase().str.starts_with("ETF"))
+    if "industry_l1" in bars.columns:
+        conds.append(pl.col("industry_l1").cast(pl.Utf8).fill_null("").str.starts_with("ETF_"))
+    if "symbol" in bars.columns:
+        conds.append(pl.col("symbol").cast(pl.Utf8).fill_null("").str.contains(r"^(51|56|58|15|16)\d{4}\."))
+    if not conds:
+        return bars.with_columns(pl.lit("STOCK").alias("asset_type"))
+    is_etf = conds[0]
+    for expr in conds[1:]:
+        is_etf = is_etf | expr
+    return bars.with_columns(pl.when(is_etf).then(pl.lit("ETF")).otherwise(pl.lit("STOCK")).alias("asset_type"))
+
+
 def _prepare(bars: pl.DataFrame) -> tuple[pl.DataFrame, dict[tuple[str, date], dict[str, Any]], list[date], dict[str, list[dict[str, Any]]]]:
-    frame = bars.with_columns(pl.col("trade_date").cast(pl.Date)).sort(["symbol", "trade_date"])
+    frame = ensure_asset_type(bars).with_columns(pl.col("trade_date").cast(pl.Date)).sort(["symbol", "trade_date"])
     index: dict[tuple[str, date], dict[str, Any]] = {}
     hist: dict[str, list[dict[str, Any]]] = {}
     dates: set[date] = set()
