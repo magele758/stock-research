@@ -21,7 +21,7 @@ const MODES: { key: SyncMode; label: string }[] = [
   { key: 'incremental', label: '增量同步' },
   { key: 'check', label: '校验' }
 ];
-const MCP_CONTRACT_TOOLS = 21;
+const MCP_CONTRACT_TOOLS = 24;
 
 interface SyncOutcome {
   provider: SyncProvider;
@@ -573,7 +573,7 @@ export function DataView() {
                   {serverName}
                   {mcp.data.version ? ` v${mcp.data.version}` : ''} · {transport ?? '—'} · {thou(calls24)} 次
                 </span>
-                <Tag tone={tools.length === MCP_CONTRACT_TOOLS ? 'pass' : 'warn'} title="契约约定 21 个 quant_* 工具">
+                <Tag tone={tools.length === MCP_CONTRACT_TOOLS ? 'pass' : 'warn'} title="契约约定 24 个 quant_* 工具">
                   {tools.length}/{MCP_CONTRACT_TOOLS} tools
                 </Tag>
               </>

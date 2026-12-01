@@ -120,7 +120,7 @@ function SortTh({ label, k, sort, dir, onSort }: { label: string; k: SortKey; so
   );
 }
 
-function RankTable({ rows }: { rows: PaperPnlRankingItem[] }) {
+function RankTable({ rows, mode }: { rows: PaperPnlRankingItem[]; mode: 'daily' | 'cum' }) {
   if (!rows.length) {
     return (
       <div className="empty" style={{ height: 148 }}>
@@ -129,46 +129,52 @@ function RankTable({ rows }: { rows: PaperPnlRankingItem[] }) {
       </div>
     );
   }
+  const isDaily = mode === 'daily';
   return (
     <div style={{ overflowX: 'auto' }}>
-      <table className="tbl dense">
+      <table className="tbl dense compact">
         <thead>
           <tr>
             <th className="n">#</th>
-            <th>标的</th>
-            <th>策略</th>
-            <th className="n">当日盈亏</th>
-            <th className="n">累计盈亏</th>
-            <th className="n">权重</th>
+            <th>标的 / 策略</th>
+            <th className="n">{isDaily ? '当日盈亏' : '累计盈亏'}</th>
+            <th className="n">{isDaily ? '累计 / 权重' : '当日 / 权重'}</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((row) => (
             <tr key={`${row.strategy_id}:${row.symbol ?? row.name}:${row.rank}`}>
               <td className="n mono">{row.rank}</td>
-              <td>
-                <span className="mono">{row.symbol || '—'}</span>
-                <span className="sub"> {row.name}</span>{' '}
-                <Tag tone={assetTone(row.asset_type)}>{row.asset_type}</Tag>
-              </td>
-              <td className="sub" title={row.strategy_id}>
-                {row.strategy_name}
-              </td>
-              <td className="n">
-                <Pnl v={row.daily_pnl} />
-                <div className="sub">
-                  <Pnl v={row.daily_return_pct} asPct />
+              <td style={{ maxWidth: 195 }}>
+                <div style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  <span className="mono">{row.symbol || '—'}</span>
+                  <span className="sub"> {row.name}</span>{' '}
+                  <Tag tone={assetTone(row.asset_type)}>{row.asset_type}</Tag>
+                </div>
+                <div
+                  className="sub"
+                  style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                  title={`${row.strategy_name} (${row.strategy_id})`}
+                >
+                  {row.strategy_name}
                 </div>
               </td>
-              <td className="n" title={`实现 ${row.realized_pnl} · 浮盈 ${row.unrealized_pnl}`}>
-                <Pnl v={row.cum_pnl} />
+              <td
+                className="n"
+                title={`实现 ${fmtCny(row.realized_pnl, true)} · 浮盈 ${fmtCny(row.unrealized_pnl, true)}`}
+              >
+                <Pnl v={isDaily ? row.daily_pnl : row.cum_pnl} />
                 <div className="sub">
-                  <Pnl v={row.cum_return_pct} asPct />
-                  {' · '}
-                  {fmtCny(row.realized_pnl, true)} 实现 / {fmtCny(row.unrealized_pnl, true)} 浮盈
+                  <Pnl v={isDaily ? row.daily_return_pct : row.cum_return_pct} asPct />
                 </div>
               </td>
-              <td className="n">{pct(row.weight_pct, 2)}</td>
+              <td
+                className="n"
+                title={`实现 ${fmtCny(row.realized_pnl, true)} · 浮盈 ${fmtCny(row.unrealized_pnl, true)}`}
+              >
+                <Pnl v={isDaily ? row.cum_pnl : row.daily_pnl} />
+                <div className="sub">权重 {pct(row.weight_pct, 1)}</div>
+              </td>
             </tr>
           ))}
         </tbody>
@@ -701,19 +707,18 @@ export function PaperLeaderboardView() {
           {() =>
             strategies.length ? (
               <div style={{ overflowX: 'auto' }}>
-                <table className="tbl dense">
+                <table className="tbl dense compact">
                   <thead>
                     <tr>
                       <th className="n">#</th>
                       <th>策略</th>
-                      <th>家族</th>
                       <th>资格</th>
                       <th className="n">净值</th>
                       <SortTh label="今日盈亏" k="daily_pnl" sort={sort} dir={dir} onSort={onSort} />
                       <SortTh label="累计盈亏" k="cum_pnl" sort={sort} dir={dir} onSort={onSort} />
                       <SortTh label="夏普" k="sharpe" sort={sort} dir={dir} onSort={onSort} />
                       <SortTh label="最大回撤" k="max_dd_pct" sort={sort} dir={dir} onSort={onSort} />
-                      <SortTh label="买入成功率" k="buy_fill_rate_pct" sort={sort} dir={dir} onSort={onSort} />
+                      <SortTh label="买入率" k="buy_fill_rate_pct" sort={sort} dir={dir} onSort={onSort} />
                       <th className="n">仓位</th>
                     </tr>
                   </thead>
@@ -726,14 +731,14 @@ export function PaperLeaderboardView() {
                           <td className="n mono" title={`日榜 #${s.rank_by_daily_pnl} · 累榜 #${s.rank_by_cum_pnl}`}>
                             {i + 1}
                           </td>
-                          <td>
-                            <i style={{ width: 8, height: 8, display: 'inline-block', background: colorOf.get(id), marginRight: 6 }} />
-                            <b>{s.spec.name}</b>
-                            <div className="sub mono">{id}</div>
-                          </td>
-                          <td>
-                            <Tag tone="info">{s.spec.family}</Tag>
-                            <div className="sub">{s.spec.rebalance_cadence}</div>
+                          <td title={`${id} · ${s.spec.family} · ${s.spec.rebalance_cadence}`}>
+                            <div style={{ whiteSpace: 'nowrap' }}>
+                              <i style={{ width: 8, height: 8, display: 'inline-block', background: colorOf.get(id), marginRight: 6 }} />
+                              <b>{s.spec.name}</b>
+                            </div>
+                            <div className="sub">
+                              <Tag tone="info">{s.spec.family}</Tag> {s.spec.rebalance_cadence}
+                            </div>
                           </td>
                           <td>
                             <QualBadge q={s.spec.qualification} />
@@ -750,10 +755,10 @@ export function PaperLeaderboardView() {
                               <Pnl v={s.daily_return_pct} asPct />
                             </div>
                           </td>
-                          <td className="n" title={`5D ${s.recent_5d_return_pct} · 20D ${s.recent_20d_return_pct}`}>
+                          <td className="n" title={`5D ${s.recent_5d_return_pct}% · 20D ${s.recent_20d_return_pct}%`}>
                             <Pnl v={s.cum_pnl} />
                             <div className="sub">
-                              <Pnl v={s.cum_return_pct} asPct /> · 5D <Pnl v={s.recent_5d_return_pct} asPct d={1} /> · 20D <Pnl v={s.recent_20d_return_pct} asPct d={1} />
+                              <Pnl v={s.cum_return_pct} asPct /> · 20D <Pnl v={s.recent_20d_return_pct} asPct d={1} />
                             </div>
                           </td>
                           <td className={`n ${pnlCls(s.sharpe)}`}>{fx(s.sharpe, 2)}</td>
@@ -761,7 +766,7 @@ export function PaperLeaderboardView() {
                           <td className="n">
                             {pct(s.buy_fill_rate_pct, 1)}
                             <div className="sub">
-                              胜率 {pct(s.win_rate_pct, 0)} · 拒 {thou(s.rejected_orders)}
+                              胜 {pct(s.win_rate_pct, 0)} · 拒 {thou(s.rejected_orders)}
                             </div>
                           </td>
                           <td className="n">
@@ -811,12 +816,12 @@ export function PaperLeaderboardView() {
                 />
               </div>
               <div className="g2">
-              <Panel title="盈利 Top" sub={`${gainers.length}`} flush>
-                <RankTable rows={gainers} />
-              </Panel>
-              <Panel title="亏损 Top" sub={`${losers.length}`} flush>
-                <RankTable rows={losers} />
-              </Panel>
+                <Panel title="盈利 Top" sub={`${gainers.length}`} flush>
+                  <RankTable rows={gainers} mode={board} />
+                </Panel>
+                <Panel title="亏损 Top" sub={`${losers.length}`} flush>
+                  <RankTable rows={losers} mode={board} />
+                </Panel>
               </div>
             </>
           )}
