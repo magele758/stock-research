@@ -25,7 +25,7 @@ DEFAULT_QUALIFICATIONS: dict[str, dict[str, Any]] = {
         "strategy_id": "strat_v5_r2_baa_hrp",
         "name": "V5 R2 四金丝雀｜层次风险平价与国债久期梯",
         "family": "fam_v5_r2_baa_hrp",
-        "universe_id": "CN_ETF_LIQUID",
+        "universe_id": "CN_ETF",
         "granularity": "1d",
         "rebalance_cadence": "1d",
         "is_start": date(2024, 2, 1),
@@ -50,7 +50,7 @@ DEFAULT_QUALIFICATIONS: dict[str, dict[str, Any]] = {
         "strategy_id": "strat_v5_r2_gpu_ml_ortho",
         "name": "V5-R2 Beta正交滚动ML截面Alpha+多久期国债Carry",
         "family": "fam_v5_r2_gpu_ml_ortho",
-        "universe_id": "CN_ETF_LIQUID",
+        "universe_id": "CN_ETF",
         "granularity": "1d",
         "rebalance_cadence": "5D",
         "is_start": date(2024, 2, 1),
@@ -75,7 +75,7 @@ DEFAULT_QUALIFICATIONS: dict[str, dict[str, Any]] = {
         "strategy_id": "strat_v5_r2_tsmom_carry",
         "name": "V5-R2 三速趋势 + 双视窗波动目标 + 国债阶梯票息（ETF）",
         "family": "fam_v5_r2_tsmom_carry",
-        "universe_id": "CN_ETF_LIQUID",
+        "universe_id": "CN_ETF",
         "granularity": "1d",
         "rebalance_cadence": "5D",
         "is_start": date(2024, 2, 1),
@@ -162,6 +162,8 @@ def _register_module(module: Any) -> None:
     for name in dir(module):
         obj = getattr(module, name)
         if not isinstance(obj, type) or not issubclass(obj, CausalStrategy) or obj is CausalStrategy:
+            continue
+        if getattr(obj, "__module__", None) != module.__name__:
             continue
         if getattr(obj, "strategy_id", None):
             register_strategy(obj)

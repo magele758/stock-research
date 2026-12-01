@@ -215,7 +215,7 @@ class V5R2TsmomCarryStrategy(CausalStrategy):
         "双向波动目标缩放：σ̂=max(σ10,σ60,σ120)，目标波动随宽基市场波动 max(σ10,σ60) 平静度升降；商品合计不超过 25%；"
         "未用风险预算全部转入国债阶梯（511010/511260/511090 按趋势与波动预算入选，余量停泊短融 511360）获取票息。"
     )
-    universe_id = "CN_ETF_LIQUID"
+    universe_id = "CN_ETF"
     asset_class = "CN_ETF"
     granularity = "1d"
     rebalance_cadence = "5D"

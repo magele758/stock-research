@@ -198,6 +198,7 @@ class V5R2GpuMlOrthoStrategy(V5GpuMlEnsembleStrategy):
     strategy_id = "strat_v5_r2_gpu_ml_ortho"
     name = "V5-R2 Beta正交滚动ML截面Alpha+多久期国债Carry"
     family = "fam_v5_r2_gpu_ml_ortho"
+    universe_id = "CN_ETF"
     description = (
         "Round-2：在流动性合格的非债券 ETF 截面上，每个调仓日只用 tau+H<=t 的净化历史样本训练 "
         "Ridge+Huber+ICIR 集成；特征加入 OLS 残差 IVOL、残差动量、Baz 多速 EWMA 趋势与市场广度交互；"

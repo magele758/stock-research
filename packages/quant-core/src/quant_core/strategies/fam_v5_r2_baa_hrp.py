@@ -300,7 +300,7 @@ class V5R2BaaHrpStrategy(CausalStrategy):
     name = "V5 R2 四金丝雀｜层次风险平价与国债久期梯"
     family = "fam_v5_r2_baa_hrp"
     description = "四类市场金丝雀控制进攻预算，以缩减协方差配置正趋势 ETF，剩余资金进入正趋势债券梯。"
-    universe_id = "CN_ETF_LIQUID"
+    universe_id = "CN_ETF"
     asset_class = "CN_ETF"
     rebalance_cadence = "1d"
     indicator_summary = "复权 1236W/13612W、SMA63、20 日均成交额、10/60 日实现波动、15 日高点回撤。"
