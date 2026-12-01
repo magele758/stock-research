@@ -2,7 +2,9 @@
 
 import { useState } from 'react';
 import { BarChart } from '@/components/charts/BarChart';
+import { ActionAdvisorPanel } from '@/components/paper/ActionAdvisorPanel';
 import { PaperLeaderboardView } from '@/components/paper/PaperLeaderboardView';
+import { TonghuashunPortfolioPanel } from '@/components/paper/TonghuashunPortfolioPanel';
 import { ShadowDriftChart } from '@/components/charts/ShadowDriftChart';
 import { Sparkline } from '@/components/charts/Sparkline';
 import { Icon } from '@/components/icons';
@@ -382,17 +384,28 @@ function ShadowDriftPane() {
   );
 }
 
-const SHADOW_PANES: { key: 'paper' | 'shadow'; label: string }[] = [
+type ShadowPaneKey = 'paper' | 'advisor' | 'broker' | 'shadow';
+const SHADOW_PANES: { key: ShadowPaneKey; label: string }[] = [
   { key: 'paper', label: '模拟交易 · 5策略盈亏榜' },
+  { key: 'advisor', label: '今日买什么 · 决策卡' },
+  { key: 'broker', label: '同花顺实盘评估' },
   { key: 'shadow', label: '影子漂移 · Perold IS / 权限门' }
 ];
 
 export function ShadowView() {
-  const [pane, setPane] = useState<'paper' | 'shadow'>('paper');
+  const [pane, setPane] = useState<ShadowPaneKey>('paper');
   return (
     <div className="stack">
       <Seg value={pane} options={SHADOW_PANES} onChange={setPane} />
-      {pane === 'paper' ? <PaperLeaderboardView /> : <ShadowDriftPane />}
+      {pane === 'paper' ? (
+        <PaperLeaderboardView />
+      ) : pane === 'advisor' ? (
+        <ActionAdvisorPanel />
+      ) : pane === 'broker' ? (
+        <TonghuashunPortfolioPanel />
+      ) : (
+        <ShadowDriftPane />
+      )}
     </div>
   );
 }

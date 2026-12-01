@@ -1,4 +1,4 @@
-"""Static catalog of the 24 `quant_*` MCP tools: 13 V2.0 + 8 V3.0 + 3 V4.0 (single source for API + MCP)."""
+"""Static catalog of the 27 `quant_*` MCP tools: 13 V2.0 + 8 V3.0 + 3 V4.0 + 3 V5.0 (single source for API + MCP)."""
 
 from __future__ import annotations
 
@@ -29,6 +29,33 @@ MCP_TOOLS: list[dict[str, str]] = [
     {"name": "quant_paper_leaderboard", "domain": "Q6", "mode": "sync", "approval": "never", "rest": "GET /api/v1/paper/dashboard"},
     {"name": "quant_paper_signals", "domain": "Q6", "mode": "sync", "approval": "never", "rest": "GET /api/v1/paper/signals"},
     {"name": "quant_sync_market_data", "domain": "Q1", "mode": "sync", "approval": "always", "rest": "POST /api/v1/data/sync"},
+    # --- V5.0 action plan + Tonghuashun portfolio diagnosis (no order placement) ---
+    {
+        "name": "quant_action_plan",
+        "domain": "Q6",
+        "mode": "sync",
+        "approval": "never",
+        "side_effect": "READ",
+        "rest": "GET /api/v1/paper/advisor",
+    },
+    {
+        "name": "quant_ths_import",
+        "domain": "Q6",
+        "mode": "sync",
+        "approval": "always",
+        "side_effect": "WRITE",
+        "rest": "POST /api/v1/paper/holdings/import",
+    },
+    {
+        "name": "quant_ths_evaluate",
+        "domain": "Q6",
+        "mode": "sync",
+        "approval": "never",
+        "side_effect": "READ",
+        "rest": "GET /api/v1/paper/holdings/evaluate",
+    },
 ]
 
-MCP_TOOL_NAMES: list[str] = [t["name"] for t in MCP_TOOLS]
+# Alias used by the V5 contract. Same list object as MCP_TOOLS (24 -> 27).
+MCP_TOOL_CATALOG: list[dict[str, str]] = MCP_TOOLS
+MCP_TOOL_NAMES: list[str] = [t["name"] for t in MCP_TOOL_CATALOG]

@@ -1558,3 +1558,156 @@ class PaperDashboardResponse(BaseModel):
     equity_curves: dict[str, list[dict[str, Any]]]
     recent_orders: list[PaperOrderRecord]
     disk_budget: DiskBudgetReport | None = None
+
+
+# ---------------------------------------------------------------------------
+# V5.0 Action Advisor ("今日买什么") & Broker / Tonghuashun Portfolio Evaluator
+# ---------------------------------------------------------------------------
+
+
+class MarketRegimeWeather(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    as_of_date: date
+    regime_label: Literal["RISK_ON", "NEUTRAL", "DEFENSIVE", "STRESS"]
+    risk_budget_pct: float
+    csi300_trend_60d_pct: float = 0.0
+    breadth_above_ma60_pct: float = 50.0
+    defensive_allocation_pct: float = 0.0
+    headline: str
+    rationale: str
+
+
+class ConsensusAllocationItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rank: int
+    symbol: str
+    name: str
+    asset_type: Literal["ETF", "STOCK"]
+    action_bucket: Literal["CORE_BUY", "DEFENSIVE_CORE", "TACTICAL_BUY", "WATCH"]
+    consensus_weight_pct: float
+    suggested_amount_cny: float
+    suggested_shares: int
+    supporting_strategies: list[str] = Field(default_factory=list)
+    strategy_votes: int = 1
+    ref_close: float
+    limit_guard_price: float | None = None
+    stop_loss_price: float | None = None
+    take_profit_price: float | None = None
+    expected_buyability_pct: float = 99.0
+    adv_20d_mn: float = 0.0
+    score: float = 0.0
+    plain_rationale: str = ""
+
+
+class ActionAdvisorResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    as_of_date: date
+    next_exec_date: date
+    snapshot_id: str
+    budget_cny: float
+    weather: MarketRegimeWeather
+    fresh_allocations: list[ConsensusAllocationItem] = Field(default_factory=list)
+    tomorrow_orders: list[PaperDailySignalItem] = Field(default_factory=list)
+    cash_reserve_pct: float = 0.0
+    cash_reserve_cny: float = 0.0
+    summary_headline: str = ""
+    risk_warnings: list[str] = Field(default_factory=list)
+
+
+class BrokerHoldingInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str
+    name: str = ""
+    shares: int
+    available_shares: int | None = None
+    avg_cost: float
+    market_price: float | None = None
+    market_value: float | None = None
+    unrealized_pnl: float | None = None
+    source: str = "tonghuashun"
+
+
+class BrokerTradeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    trade_date: date
+    symbol: str
+    name: str = ""
+    side: Literal["BUY", "SELL"]
+    shares: int
+    price: float
+    amount: float | None = None
+    fee: float = 0.0
+    source: str = "tonghuashun"
+
+
+class BrokerImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_label: str = "tonghuashun_main"
+    broker: Literal["tonghuashun", "miniqmt", "manual"] = "tonghuashun"
+    holdings_text: str = ""
+    trades_text: str = ""
+    holdings: list[BrokerHoldingInput] = Field(default_factory=list)
+    trades: list[BrokerTradeInput] = Field(default_factory=list)
+    cash_cny: float = 0.0
+    replace_existing: bool = True
+
+
+class BrokerHoldingDiagnosis(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str
+    name: str
+    asset_type: Literal["ETF", "STOCK", "OTHER"] = "STOCK"
+    shares: int
+    available_shares: int = 0
+    avg_cost: float
+    latest_price: float
+    latest_date: date | None = None
+    market_value: float
+    weight_pct: float
+    daily_pnl: float = 0.0
+    daily_return_pct: float = 0.0
+    unrealized_pnl: float = 0.0
+    unrealized_return_pct: float = 0.0
+    vol_20d_ann_pct: float | None = None
+    mom_20d_pct: float | None = None
+    strategy_votes: int = 0
+    supporting_strategies: list[str] = Field(default_factory=list)
+    consensus_target_weight_pct: float = 0.0
+    weight_gap_pct: float = 0.0
+    action_advice: Literal["KEEP", "ADD", "TRIM", "EXIT", "BUY_NEW"] = "KEEP"
+    advice_reason: str = ""
+
+
+class BrokerPortfolioEvalResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_label: str
+    broker: str
+    as_of_date: date
+    imported_at: str
+    snapshot_id: str
+    cash_cny: float
+    holdings_market_value: float
+    total_equity_cny: float
+    total_daily_pnl: float
+    total_daily_return_pct: float
+    total_unrealized_pnl: float
+    total_unrealized_return_pct: float
+    realized_pnl_from_trades: float = 0.0
+    positions_count: int
+    trades_count: int
+    concentration_hhi: float
+    top3_weight_pct: float
+    portfolio_vol_20d_ann_pct: float | None = None
+    strategy_overlap_pct: float = 0.0
+    risk_flags: list[str] = Field(default_factory=list)
+    holdings: list[BrokerHoldingDiagnosis] = Field(default_factory=list)
+    rebalance_suggestions: list[BrokerHoldingDiagnosis] = Field(default_factory=list)
+    bridge_status: str = "imported_snapshot"

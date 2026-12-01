@@ -3,7 +3,8 @@
 Every function pins its result to a concrete `snapshot_id`, calls the real
 `quant_core` lake/engines (never synthesises prices) and raises
 `deps.ServiceUnavailable | NotFound | InvalidArgument` for expected failures.
-There is deliberately NO order/broker function in this module.
+There is deliberately NO order-placement function in this module. Broker
+portfolio import only stores a local snapshot for read-only diagnosis.
 
 V3.0 modules (`quant_core.glossary`, `validation.formal`, `factors.regime`, `risk.capacity`,
 `quant_api.orchestrator`) are imported lazily inside functions so V2.0 keeps working without them.
@@ -19,17 +20,21 @@ import os
 import re
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import polars as pl
 from pydantic import BaseModel
 from quant_core.schemas import (
+    ActionAdvisorResponse,
     AsyncJobRecord,
     BacktestRequest,
     BacktestResult,
     BarraExposureRequest,
     BarraExposureResult,
+    BrokerImportRequest,
+    BrokerPortfolioEvalResponse,
     CapacityAnalysisRequest,
     CapacityFrontierResult,
     CpcvRequest,
@@ -1468,3 +1473,125 @@ def paper_step(
     out["snapshot_id"] = sid
     out["reset"] = bool(reset)
     return out
+
+
+def _paper_universe_ids() -> list[str]:
+    """Universes the live paper book actually trades, matching `paper_step`."""
+    ids: list[str] = []
+    try:
+        from quant_core.strategies.registry import get_paper_strategy_specs
+
+        for spec, _strategy in get_paper_strategy_specs():
+            uid = str(getattr(spec, "universe_id", "") or "")
+            if uid and uid not in ids:
+                ids.append(uid)
+    except Exception:  # noqa: BLE001 - fall back to the audited default universes
+        ids = []
+    if not ids:
+        ids = ["CN_ETF", "CN_ALL", "CSI300", "CSI500"]
+    return ids
+
+
+def _load_paper_bars() -> pl.DataFrame:
+    """Latest real bars for the paper universes (same loader as `paper_step`)."""
+    try:
+        lake = deps.get_lake()
+    except ServiceUnavailable:
+        return pl.DataFrame()
+    snap = deps.latest_snapshot_or_none()
+    snapshot_id = snap.snapshot_id if snap is not None else None
+    end = _as_date(snap.as_of) if snap is not None else None
+    start = end - timedelta(days=RISK_LOOKBACK_DAYS) if end is not None else None
+    frames: list[pl.DataFrame] = []
+    for uid in _paper_universe_ids():
+        frame = _load_universe_bars(lake, uid, start, end, snapshot_id)
+        if frame is not None:
+            frames.append(frame)
+    if not frames:
+        return pl.DataFrame()
+    merged = frames[0] if len(frames) == 1 else pl.concat(frames, how="diagonal_relaxed")
+    if {"symbol", "trade_date"} <= set(merged.columns):
+        return merged.unique(subset=["symbol", "trade_date"], keep="last")
+    return merged
+
+
+class QuantApiService:
+    """V5 paper advisor + Tonghuashun portfolio surface shared with MCP.
+
+    `state_dir` is resolved on each call via `deps.state_dir()` (same place the
+    paper ledger falls back to when the lake has no `db_path`).
+    """
+
+    @property
+    def state_dir(self) -> Path:
+        return deps.state_dir()
+
+    def _paper_ledger(self) -> Any:
+        ledger = _open_paper_ledger()
+        if ledger is None:
+            raise ServiceUnavailable("paper ledger is not available")
+        return ledger
+
+    def _broker_store(self) -> Any:
+        from quant_core.paper.broker_import import BrokerPortfolioStore
+
+        return BrokerPortfolioStore(self.state_dir / "broker_portfolio.db")
+
+    def paper_advisor(
+        self,
+        budget_cny: float = 100_000.0,
+        as_of_date: date | None = None,
+        max_items: int = 12,
+    ) -> ActionAdvisorResponse:
+        from quant_core.paper.advisor import build_action_advisor
+
+        return build_action_advisor(
+            self._paper_ledger(),
+            _load_paper_bars(),
+            _paper_snapshot_id(),
+            budget_cny=budget_cny,
+            as_of_date=as_of_date,
+            max_items=max_items,
+        )
+
+    def broker_import(self, req: BrokerImportRequest) -> BrokerPortfolioEvalResponse:
+        self._broker_store().import_payload(req)
+        return self.broker_evaluate(account_label=req.account_label)
+
+    def broker_evaluate(self, account_label: str = "tonghuashun_main") -> BrokerPortfolioEvalResponse:
+        try:
+            return self._broker_store().evaluate(
+                account_label,
+                _load_paper_bars(),
+                self._paper_ledger(),
+                _paper_snapshot_id(),
+            )
+        except KeyError as exc:
+            raise NotFound(f"broker account {account_label!r} not found") from exc
+
+    def broker_accounts(self) -> list[dict[str, Any]]:
+        return list(self._broker_store().list_accounts())
+
+
+def _quant_api_service() -> QuantApiService:
+    return QuantApiService()
+
+
+def paper_advisor(
+    budget_cny: float = 100_000.0,
+    as_of_date: date | None = None,
+    max_items: int = 12,
+) -> ActionAdvisorResponse:
+    return _quant_api_service().paper_advisor(budget_cny, as_of_date, max_items)
+
+
+def broker_import(req: BrokerImportRequest) -> BrokerPortfolioEvalResponse:
+    return _quant_api_service().broker_import(req)
+
+
+def broker_evaluate(account_label: str = "tonghuashun_main") -> BrokerPortfolioEvalResponse:
+    return _quant_api_service().broker_evaluate(account_label)
+
+
+def broker_accounts() -> list[dict[str, Any]]:
+    return _quant_api_service().broker_accounts()

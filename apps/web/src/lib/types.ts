@@ -1105,3 +1105,147 @@ export interface PaperStepSummary {
   snapshot_id?: string | null;
   message?: string;
 }
+
+// --- V5.0 Action Advisor ("今日买什么") & Broker / Tonghuashun Portfolio Evaluator ---
+
+export interface MarketRegimeWeather {
+  as_of_date: string;
+  regime_label: 'RISK_ON' | 'NEUTRAL' | 'DEFENSIVE' | 'STRESS' | string;
+  risk_budget_pct: number;
+  csi300_trend_60d_pct: number;
+  breadth_above_ma60_pct: number;
+  defensive_allocation_pct: number;
+  headline: string;
+  rationale: string;
+}
+
+export interface ConsensusAllocationItem {
+  rank: number;
+  symbol: string;
+  name: string;
+  asset_type: 'ETF' | 'STOCK' | string;
+  action_bucket: 'CORE_BUY' | 'DEFENSIVE_CORE' | 'TACTICAL_BUY' | 'WATCH' | string;
+  consensus_weight_pct: number;
+  suggested_amount_cny: number;
+  suggested_shares: number;
+  supporting_strategies: string[];
+  strategy_votes: number;
+  ref_close: number;
+  limit_guard_price?: number | null;
+  stop_loss_price?: number | null;
+  take_profit_price?: number | null;
+  expected_buyability_pct: number;
+  adv_20d_mn: number;
+  score: number;
+  plain_rationale: string;
+}
+
+export interface ActionAdvisorResponse {
+  as_of_date: string;
+  next_exec_date: string;
+  snapshot_id: string;
+  budget_cny: number;
+  weather: MarketRegimeWeather;
+  fresh_allocations: ConsensusAllocationItem[];
+  tomorrow_orders: PaperDailySignalItem[];
+  cash_reserve_pct: number;
+  cash_reserve_cny: number;
+  summary_headline: string;
+  risk_warnings: string[];
+}
+
+export interface BrokerHoldingInput {
+  symbol: string;
+  name?: string;
+  shares: number;
+  available_shares?: number | null;
+  avg_cost: number;
+  market_price?: number | null;
+  market_value?: number | null;
+  unrealized_pnl?: number | null;
+  source?: string;
+}
+
+export interface BrokerTradeInput {
+  trade_date: string;
+  symbol: string;
+  name?: string;
+  side: 'BUY' | 'SELL';
+  shares: number;
+  price: number;
+  amount?: number | null;
+  fee?: number;
+  source?: string;
+}
+
+export interface BrokerImportRequest {
+  account_label?: string;
+  broker?: 'tonghuashun' | 'miniqmt' | 'manual';
+  holdings_text?: string;
+  trades_text?: string;
+  holdings?: BrokerHoldingInput[];
+  trades?: BrokerTradeInput[];
+  cash_cny?: number;
+  replace_existing?: boolean;
+}
+
+export interface BrokerHoldingDiagnosis {
+  symbol: string;
+  name: string;
+  asset_type: 'ETF' | 'STOCK' | 'OTHER' | string;
+  shares: number;
+  available_shares: number;
+  avg_cost: number;
+  latest_price: number;
+  latest_date?: string | null;
+  market_value: number;
+  weight_pct: number;
+  daily_pnl: number;
+  daily_return_pct: number;
+  unrealized_pnl: number;
+  unrealized_return_pct: number;
+  vol_20d_ann_pct?: number | null;
+  mom_20d_pct?: number | null;
+  strategy_votes: number;
+  supporting_strategies: string[];
+  consensus_target_weight_pct: number;
+  weight_gap_pct: number;
+  action_advice: 'KEEP' | 'ADD' | 'TRIM' | 'EXIT' | 'BUY_NEW' | string;
+  advice_reason: string;
+}
+
+export interface BrokerPortfolioEvalResponse {
+  account_label: string;
+  broker: string;
+  as_of_date: string;
+  imported_at: string;
+  snapshot_id: string;
+  cash_cny: number;
+  holdings_market_value: number;
+  total_equity_cny: number;
+  total_daily_pnl: number;
+  total_daily_return_pct: number;
+  total_unrealized_pnl: number;
+  total_unrealized_return_pct: number;
+  realized_pnl_from_trades: number;
+  positions_count: number;
+  trades_count: number;
+  concentration_hhi: number;
+  top3_weight_pct: number;
+  portfolio_vol_20d_ann_pct?: number | null;
+  strategy_overlap_pct: number;
+  risk_flags: string[];
+  holdings: BrokerHoldingDiagnosis[];
+  rebalance_suggestions: BrokerHoldingDiagnosis[];
+  bridge_status: string;
+}
+
+export interface BrokerAccountSummary {
+  account_label: string;
+  broker: string;
+  cash_cny: number;
+  imported_at: string;
+  bridge_status: string;
+  holdings_count?: number;
+  trades_count?: number;
+}

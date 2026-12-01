@@ -6,11 +6,15 @@
  * the UI must surface `API OFFLINE` instead of rendering numbers.
  */
 import type {
+  ActionAdvisorResponse,
   ApiHealth,
   BacktestRequest,
   BacktestResult,
   BarraExposureRequest,
   BarraExposureResult,
+  BrokerAccountSummary,
+  BrokerImportRequest,
+  BrokerPortfolioEvalResponse,
   CpcvRequest,
   CpcvResult,
   DataHealthReport,
@@ -320,7 +324,32 @@ export const quantApi = {
   paperStrategy: (strategyId: string, signal?: AbortSignal) =>
     quantRequest<PaperStrategyDetailResponse>(`/paper/strategies/${encodeURIComponent(strategyId)}`, { signal, timeoutMs: 30_000 }),
 
-  paperStep: (signal?: AbortSignal) => quantRequest<PaperStepSummary>('/paper/step', { method: 'POST', body: {}, signal, timeoutMs: 180_000 })
+  paperStep: (signal?: AbortSignal) => quantRequest<PaperStepSummary>('/paper/step', { method: 'POST', body: {}, signal, timeoutMs: 180_000 }),
+
+  paperAdvisor: (q: { budget_cny?: number; as_of_date?: string | null; max_items?: number } = {}, signal?: AbortSignal) =>
+    quantRequest<ActionAdvisorResponse>('/paper/advisor', {
+      signal,
+      query: { budget_cny: q.budget_cny ?? 100_000, as_of_date: q.as_of_date, max_items: q.max_items ?? 12 },
+      timeoutMs: 30_000
+    }),
+
+  brokerImport: (req: BrokerImportRequest, signal?: AbortSignal) =>
+    quantRequest<BrokerPortfolioEvalResponse>('/paper/holdings/import', {
+      method: 'POST',
+      body: req,
+      signal,
+      timeoutMs: 30_000
+    }),
+
+  brokerEvaluate: (q: { account_label?: string } = {}, signal?: AbortSignal) =>
+    quantRequest<BrokerPortfolioEvalResponse>('/paper/holdings/evaluate', {
+      signal,
+      query: { account_label: q.account_label ?? 'tonghuashun_main' },
+      timeoutMs: 30_000
+    }),
+
+  brokerAccounts: (signal?: AbortSignal) =>
+    quantRequest<BrokerAccountSummary[]>('/paper/holdings/profiles', { signal, timeoutMs: 15_000 })
 };
 
 export type QuantApi = typeof quantApi;

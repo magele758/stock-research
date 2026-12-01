@@ -1,4 +1,4 @@
-"""MCP contract tests: 24 tools (13 V2.0 + 8 V3.0 + 3 V4.0), McpEnvelope validity, strict <= 8,192-byte responses,
+"""MCP contract tests: 27 tools (13 V2.0 + 8 V3.0 + 3 V4.0 + 3 V5.0), McpEnvelope validity, strict <= 8,192-byte responses,
 async fast-accept, Bearer guard, stdio transport and the Agent Home registration dry run."""
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ V3_TOOLS = [
     "quant_publish_research_finding",
 ]
 V4_TOOLS = ["quant_paper_leaderboard", "quant_paper_signals", "quant_sync_market_data"]
+V5_TOOLS = ["quant_action_plan", "quant_ths_import", "quant_ths_evaluate"]
 # tool / path words that must never appear (read-only research surface)
 FORBIDDEN = re.compile(r"order|broker|execut|trade|position|account|buy|sell|ctp|qmt|place", re.IGNORECASE)
 
@@ -68,6 +69,9 @@ CALLS: dict[str, dict] = {
     "quant_paper_signals": {},
     "quant_sync_market_data": {"provider": "tushare", "mode": "check", "start_date": "2024-02-01",
                                 "include_intraday_60m": False},
+    "quant_action_plan": {"budget_cny": 100000, "max_items": 4},
+    "quant_ths_import": {"holdings_text": "", "trades_text": "", "cash_cny": 0, "replace_existing": True},
+    "quant_ths_evaluate": {},
 }
 
 
@@ -104,23 +108,29 @@ def call(name: str, args: dict | None = None) -> tuple[str, McpEnvelope]:
 # ---------------------------------------------------------------------------
 
 
-def test_exactly_24_quant_tools_registered_with_schemas(env):
+def test_exactly_27_quant_tools_registered_with_schemas(env):
     async def go():
         async with Client(build_server()) as c:
             return (await c.list_tools()).tools
 
     tools = anyio.run(go)
     names = [t.name for t in tools]
-    assert sorted(names) == sorted(MCP_TOOL_NAMES) and len(names) == 24 == len(set(names))
+    reg = [n for n, _, _ in _REGISTRY]
+    assert names == reg and len(names) == 27 == len(set(names))
     assert all(n.startswith("quant_") for n in names)
     for t in tools:
         assert t.input_schema["type"] == "object" and t.description
     assert not [n for n in names if FORBIDDEN.search(n)]
-    # no forbidden words in any argument name either
-    assert not [(t.name, k) for t in tools for k in t.input_schema.get("properties", {}) if FORBIDDEN.search(k)]
-    assert [n for n, _, _ in _REGISTRY] == MCP_TOOL_NAMES  # registry / catalog 100% in sync, same order
-    assert MCP_TOOL_NAMES[13:21] == V3_TOOLS
-    assert MCP_TOOL_NAMES[21:] == V4_TOOLS
+    # Legacy research tools stay free of broker/order argument names. V5 import args are the shared contract.
+    legacy = [t for t in tools if t.name not in set(V5_TOOLS)]
+    assert not [(t.name, k) for t in legacy for k in t.input_schema.get("properties", {}) if FORBIDDEN.search(k)]
+    assert reg[13:21] == V3_TOOLS
+    assert reg[21:24] == V4_TOOLS
+    assert reg[24:] == V5_TOOLS
+    if set(V5_TOOLS) <= set(MCP_TOOL_NAMES):
+        assert reg == list(MCP_TOOL_NAMES)  # registry / catalog 100% in sync, same order
+    else:
+        assert list(MCP_TOOL_NAMES) == reg[: len(MCP_TOOL_NAMES)]
     props = {t.name: t.input_schema["properties"] for t in tools}
     assert {"query_or_term_id", "category", "context_values"} <= set(props["quant_glossary_lookup"])
     assert {"factor_id", "expression", "experiment_id", "universe_id", "trial_count_m", "bootstrap_b", "snapshot_id",
@@ -132,6 +142,10 @@ def test_exactly_24_quant_tools_registered_with_schemas(env):
     assert {"as_of_date", "top_n"} <= set(props["quant_paper_leaderboard"])
     assert {"strategy_id", "action"} <= set(props["quant_paper_signals"])
     assert {"provider", "mode", "start_date", "include_intraday_60m"} <= set(props["quant_sync_market_data"])
+    assert {"budget_cny", "as_of_date", "max_items"} <= set(props["quant_action_plan"])
+    assert {"holdings_text", "trades_text", "cash_cny", "account_label", "broker", "replace_existing"} <= set(
+        props["quant_ths_import"])
+    assert {"account_label"} <= set(props["quant_ths_evaluate"])
 
 
 def test_all_tools_return_valid_envelope_within_8kib(env):
@@ -153,7 +167,7 @@ def test_all_tools_return_valid_envelope_within_8kib(env):
     CALLS["quant_publish_research_finding"]["study_id"] = disp.summary["study_id"]
 
     sizes: dict[str, int] = {}
-    for name in MCP_TOOL_NAMES:
+    for name in [n for n, _, _ in _REGISTRY]:
         text, envl = call(name, CALLS[name])
         size = len(text.encode("utf-8"))
         sizes[name] = size
@@ -165,7 +179,7 @@ def test_all_tools_return_valid_envelope_within_8kib(env):
             assert envl.snapshot_id == fakes.SNAP_ID, name
             assert envl.provenance and envl.provenance.snapshot_id == fakes.SNAP_ID
         assert json.loads(text)  # strictly valid JSON
-    assert max(sizes.values()) <= MAX and len(sizes) == 24
+    assert max(sizes.values()) <= MAX and len(sizes) == 27
 
 
 def test_heavy_results_go_to_artifacts(env):
@@ -443,7 +457,7 @@ def test_tool_call_stats_feed_api_catalog(env):
     call("quant_glossary_lookup", {"query_or_term_id": "zzz-nothing"})
     call("quant_list_research_studies", {"view": "clusters"})
     tools = {t["name"]: t for t in service.mcp_catalog()["tools"]}
-    assert len(tools) == 24
+    assert len(tools) == len(MCP_TOOL_NAMES)
     assert tools["quant_glossary_lookup"]["calls"] == 2 and tools["quant_glossary_lookup"]["errors"] == 1
     assert tools["quant_list_research_studies"]["calls"] == 1 and tools["quant_list_research_studies"]["avg_ms"] is not None
 
@@ -504,6 +518,173 @@ def test_v4_paper_tools_and_mocked_market_sync(env, monkeypatch):
     assert synced.summary["disk_budget"]["within_budget"] is True
     assert synced.summary["disk_budget"]["lake_size_mb"] == 1.5
     assert "lake_root" not in synced.summary["disk_budget"]
+
+
+def _sample_plan(budget: float = 100000.0):
+    from datetime import date
+
+    from quant_core.schemas import (
+        ActionAdvisorResponse,
+        ConsensusAllocationItem,
+        MarketRegimeWeather,
+        PaperDailySignalItem,
+    )
+
+    day = date(2026, 4, 1)
+    return ActionAdvisorResponse(
+        as_of_date=day,
+        next_exec_date=date(2026, 4, 2),
+        snapshot_id=fakes.SNAP_ID,
+        budget_cny=budget,
+        weather=MarketRegimeWeather(
+            as_of_date=day, regime_label="RISK_ON", risk_budget_pct=80.0,
+            headline="risk on", rationale="breadth ok", defensive_allocation_pct=10.0,
+        ),
+        fresh_allocations=[
+            ConsensusAllocationItem(
+                rank=1, symbol="510300", name="沪深300ETF", asset_type="ETF", action_bucket="CORE_BUY",
+                consensus_weight_pct=40.0, suggested_amount_cny=40000.0, suggested_shares=1000,
+                ref_close=4.0, limit_guard_price=4.2, plain_rationale="consensus core",
+            )
+        ],
+        tomorrow_orders=[
+            PaperDailySignalItem(
+                strategy_id="fam_v5", strategy_name="v5", signal_date=day, expected_exec_date=date(2026, 4, 2),
+                symbol="510300", name="沪深300ETF", asset_type="ETF", action="BUY", target_weight_pct=40.0,
+                ref_close=4.0, limit_guard_price=4.2, rationale="add core",
+            )
+        ],
+        cash_reserve_pct=20.0,
+        cash_reserve_cny=budget * 0.2,
+        summary_headline="buy the core ETF",
+        risk_warnings=["single-name cap"],
+    )
+
+
+def _sample_eval():
+    from datetime import date
+
+    from quant_core.schemas import BrokerHoldingDiagnosis, BrokerPortfolioEvalResponse
+
+    return BrokerPortfolioEvalResponse(
+        account_label="tonghuashun_main",
+        broker="tonghuashun",
+        as_of_date=date(2026, 4, 1),
+        imported_at="2026-04-01T15:00:00",
+        snapshot_id=fakes.SNAP_ID,
+        cash_cny=10000.0,
+        holdings_market_value=90000.0,
+        total_equity_cny=100000.0,
+        total_daily_pnl=500.0,
+        total_daily_return_pct=0.5,
+        total_unrealized_pnl=8000.0,
+        total_unrealized_return_pct=9.7,
+        positions_count=2,
+        trades_count=3,
+        concentration_hhi=0.42,
+        top3_weight_pct=90.0,
+        strategy_overlap_pct=55.0,
+        risk_flags=["top weight high"],
+        holdings=[
+            BrokerHoldingDiagnosis(
+                symbol="600519", name="贵州茅台", shares=100, avg_cost=1500.0, latest_price=1600.0,
+                market_value=160000.0, weight_pct=70.0, unrealized_pnl=10000.0, action_advice="TRIM",
+                advice_reason="over weight",
+            ),
+            BrokerHoldingDiagnosis(
+                symbol="510300", name="沪深300ETF", shares=1000, avg_cost=3.8, latest_price=4.0,
+                market_value=4000.0, weight_pct=20.0, unrealized_pnl=200.0, action_advice="KEEP",
+                advice_reason="in consensus",
+            ),
+        ],
+    )
+
+
+def test_v5_action_plan_and_ths_import_evaluate(env, monkeypatch):
+    from datetime import date
+
+    from quant_api import deps
+    from quant_core.schemas import BrokerImportRequest
+
+    seen: dict[str, object] = {}
+
+    class FakeSvc:
+        def paper_advisor(self, budget_cny: float = 100000.0, as_of_date: date | None = None, max_items: int = 12):
+            seen["advisor"] = (budget_cny, as_of_date, max_items)
+            return _sample_plan(budget_cny)
+
+        def broker_import(self, req: BrokerImportRequest):
+            seen["import"] = req
+            ev = _sample_eval()
+            return ev.model_copy(update={"account_label": req.account_label, "broker": req.broker, "cash_cny": req.cash_cny})
+
+        def broker_evaluate(self, account_label: str = "tonghuashun_main"):
+            seen["eval"] = account_label
+            if account_label == "missing":
+                raise deps.NotFound(f"account {account_label} not found")
+            return _sample_eval().model_copy(update={"account_label": account_label})
+
+    monkeypatch.setattr("quant_mcp.server._svc", lambda: FakeSvc())
+
+    text, plan = call("quant_action_plan", {"budget_cny": 200000, "as_of_date": "2026-04-01", "max_items": 5})
+    assert len(text.encode()) <= MAX and plan.status == "ok" and plan.error is None
+    assert plan.snapshot_id == fakes.SNAP_ID
+    assert seen["advisor"] == (200000.0, date(2026, 4, 1), 5)
+    assert plan.summary["budget_cny"] == 200000.0
+    assert plan.summary["weather"]["regime_label"] == "RISK_ON"
+    assert plan.summary["allocations"][0]["suggested_amount_cny"] == 40000.0
+    assert plan.summary["allocations"][0]["suggested_shares"] == 1000
+    assert plan.summary["allocations"][0]["limit_guard_price"] == 4.2
+    assert plan.summary["tomorrow_orders"][0]["action"] == "BUY"
+    assert plan.summary["tomorrow_orders"][0]["limit_guard_price"] == 4.2
+    assert plan.artifact and plan.artifact.uri.startswith("quant-artifact://")
+
+    _, bad_date = call("quant_action_plan", {"as_of_date": "not-a-date"})
+    assert bad_date.status == "error" and bad_date.error.code == McpErrorCode.INVALID_ARGUMENT
+
+    holdings = "证券代码\t证券名称\t股票余额\t成本价\n600519\t贵州茅台\t100\t1500\n"
+    text, imported = call("quant_ths_import", {
+        "holdings_text": holdings, "trades_text": "", "cash_cny": 12000,
+        "account_label": "ths_demo", "broker": "miniqmt", "replace_existing": False,
+    })
+    assert len(text.encode()) <= MAX and imported.status == "ok"
+    req = seen["import"]
+    assert isinstance(req, BrokerImportRequest)
+    assert req.holdings_text == holdings and req.cash_cny == 12000.0
+    assert req.account_label == "ths_demo" and req.broker == "miniqmt" and req.replace_existing is False
+    assert imported.summary["concentration_hhi"] == 0.42
+    assert imported.summary["strategy_overlap_pct"] == 55.0
+    assert imported.summary["total_unrealized_pnl"] == 8000.0
+    assert imported.summary["actions"]["TRIM"] == 1 and imported.summary["actions"]["KEEP"] == 1
+    assert imported.summary["holdings"][0]["action_advice"] == "TRIM"
+    assert imported.artifact and imported.artifact.uri.startswith("quant-artifact://")
+
+    _, bad_broker = call("quant_ths_import", {"broker": "ctp"})
+    assert bad_broker.status == "error" and bad_broker.error.code == McpErrorCode.INVALID_ARGUMENT
+
+    text, ev = call("quant_ths_evaluate", {"account_label": "ths_demo"})
+    assert len(text.encode()) <= MAX and ev.status == "ok" and ev.snapshot_id == fakes.SNAP_ID
+    assert seen["eval"] == "ths_demo"
+    assert ev.summary["account_label"] == "ths_demo"
+    assert ev.summary["total_daily_pnl"] == 500.0
+    assert set(ev.summary["actions"]) <= {"KEEP", "ADD", "TRIM", "EXIT", "BUY_NEW"}
+
+    _, missing = call("quant_ths_evaluate", {"account_label": "missing"})
+    assert missing.status == "error" and missing.error.code == McpErrorCode.NOT_FOUND
+
+
+def test_v5_tools_degrade_when_service_unwired(env, monkeypatch):
+    from quant_api import deps
+
+    def unwired():
+        raise deps.ServiceUnavailable("QuantApiService is not wired", code="DATA_STALE")
+
+    monkeypatch.setattr("quant_mcp.server._svc", unwired)
+    for name in V5_TOOLS:
+        text, envl = call(name, CALLS[name])
+        assert len(text.encode()) <= MAX
+        assert envl.status == "degraded" and envl.error is None and envl.snapshot_id == fakes.SNAP_ID, name
+        assert envl.summary["available"] is False
 
 
 # --- envelope size guard ------------------------------------------------------------------------
@@ -575,7 +756,7 @@ def test_stdio_transport_lists_21_tools(tmp_path):
                 return [t.name for t in tools], res.content[0].text
 
     names, text = anyio.run(go)
-    assert sorted(names) == sorted(MCP_TOOL_NAMES)
+    assert sorted(names) == sorted(n for n, _, _ in _REGISTRY)
     envl = McpEnvelope.model_validate_json(text)  # empty lake -> clean DATA_STALE envelope, not a crash
     assert envl.status == "error" and envl.error.code == McpErrorCode.DATA_STALE
 
@@ -616,7 +797,7 @@ def test_streamable_http_server_boots_and_serves_tools(tmp_path):
                     return [t.name for t in (await c.list_tools()).tools]
 
         names = anyio.run(go)
-        assert sorted(names) == sorted(MCP_TOOL_NAMES)
+        assert sorted(names) == sorted(n for n, _, _ in _REGISTRY)
     finally:
         proc.terminate()
         proc.wait(timeout=10)

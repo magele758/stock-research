@@ -1,4 +1,7 @@
-"""`/api/v1/*` routes. Read-only research surface: no broker / order routes exist."""
+"""`/api/v1/*` routes. Research surface plus local broker-portfolio diagnosis.
+
+Broker routes import a Tonghuashun snapshot and score it. They never place orders.
+"""
 
 from __future__ import annotations
 
@@ -9,11 +12,14 @@ from fastapi import APIRouter, Body, Header, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from quant_core.schemas import (
+    ActionAdvisorResponse,
     AsyncJobRecord,
     BacktestRequest,
     BacktestResult,
     BarraExposureRequest,
     BarraExposureResult,
+    BrokerImportRequest,
+    BrokerPortfolioEvalResponse,
     CapacityAnalysisRequest,
     CapacityFrontierResult,
     CpcvRequest,
@@ -410,3 +416,30 @@ def paper_signals(
 @router.post("/paper/step", tags=["paper"])
 def paper_step(req: PaperStepRequest = Body(default_factory=PaperStepRequest)) -> dict[str, Any]:
     return service.paper_step(req.start_date, req.end_date, req.reset, req.snapshot_id)
+
+
+# -- V5 action advisor + Tonghuashun portfolio diagnosis (no order placement) ------
+
+
+@router.get("/paper/advisor", response_model=ActionAdvisorResponse, tags=["paper"])
+def paper_advisor(
+    budget_cny: float = 100_000.0,
+    as_of_date: date | None = None,
+    max_items: int = 12,
+) -> ActionAdvisorResponse:
+    return service.paper_advisor(budget_cny, as_of_date, max_items)
+
+
+@router.post("/paper/holdings/import", response_model=BrokerPortfolioEvalResponse, tags=["paper"])
+def paper_holdings_import(req: BrokerImportRequest) -> BrokerPortfolioEvalResponse:
+    return service.broker_import(req)
+
+
+@router.get("/paper/holdings/evaluate", response_model=BrokerPortfolioEvalResponse, tags=["paper"])
+def paper_holdings_evaluate(account_label: str = "tonghuashun_main") -> BrokerPortfolioEvalResponse:
+    return service.broker_evaluate(account_label)
+
+
+@router.get("/paper/holdings/profiles", tags=["paper"])
+def paper_holdings_profiles() -> list[dict[str, Any]]:
+    return service.broker_accounts()

@@ -15,24 +15,276 @@ import hmac
 import json
 import os
 import sys
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
 import anyio
 from mcp.server.mcpserver import MCPServer
+from quant_api import deps
 from quant_api.catalog import MCP_TOOL_NAMES
+from quant_core.schemas import BrokerImportRequest
 
+from . import envelope as E
 from . import tools as T
 
 INSTRUCTIONS = (
-    "Pro-Quant V3.0 deterministic quant research tools (PIT data lake, factor lab, CPCV/DSR gate, Barra CNE6, "
+    "Pro-Quant deterministic quant research tools (PIT data lake, factor lab, CPCV/DSR gate, Barra CNE6, "
     "cvxpy optimizer, A-share microstructure backtest, shadow drift, glossary, formal verification, regime and "
-    "capacity analysis, cluster research ledger, paper leaderboard and free-market sync; 24 tools). "
+    "capacity analysis, cluster research ledger, paper leaderboard, free-market sync, action plan and local "
+    "holdings import; 27 tools). "
     "Every response is a McpEnvelope JSON <= 8 KiB; "
     "large tables are returned as quant-artifact:// references. Long jobs: pass async_mode=true and poll by calling "
-    "the same tool with job_id. READ-ONLY: no broker connection or order placement exists. Never present outputs as "
+    "the same tool with job_id. No live broker connection or order placement. Never present outputs as "
     "investment advice."
 )
+
+# Appended when catalog.py (owned by the API worker) has not published them yet.
+V5_TOOL_NAMES = ["quant_action_plan", "quant_ths_import", "quant_ths_evaluate"]
+
+
+def _svc() -> Any:
+    """QuantApiService instance. Methods are wired in parallel by the API worker."""
+    from quant_api import service as svc_mod
+
+    factory = getattr(svc_mod, "get_quant_service", None) or getattr(svc_mod, "get_service", None)
+    if callable(factory):
+        return factory()
+    cls = getattr(svc_mod, "QuantApiService", None)
+    if cls is None:
+        raise deps.ServiceUnavailable("QuantApiService is not wired", code="DATA_STALE")
+    try:
+        return cls()
+    except TypeError:
+        return cls(deps.get_lake())
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _iso(value: Any) -> str | None:
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _dump(value: Any) -> dict[str, Any]:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    if isinstance(value, dict):
+        return json.loads(json.dumps(value, default=str))
+    raise TypeError(f"unexpected payload type {type(value).__name__}")
+
+
+def _degraded(rid: str, sid: str, as_of: str, summary: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    return E.ok_envelope(rid, snapshot_id=sid, as_of=as_of, summary=summary, status="degraded"), summary
+
+
+def _alloc_row(row: Any) -> dict[str, Any]:
+    return {
+        "rank": _field(row, "rank"),
+        "symbol": _field(row, "symbol"),
+        "name": _field(row, "name"),
+        "asset_type": _field(row, "asset_type"),
+        "action_bucket": _field(row, "action_bucket"),
+        "consensus_weight_pct": _field(row, "consensus_weight_pct"),
+        "suggested_amount_cny": _field(row, "suggested_amount_cny"),
+        "suggested_shares": _field(row, "suggested_shares"),
+        "ref_close": _field(row, "ref_close"),
+        "limit_guard_price": _field(row, "limit_guard_price"),
+        "stop_loss_price": _field(row, "stop_loss_price"),
+        "plain_rationale": _field(row, "plain_rationale") or "",
+    }
+
+
+def _order_row(row: Any) -> dict[str, Any]:
+    return {
+        "strategy_id": _field(row, "strategy_id"),
+        "symbol": _field(row, "symbol"),
+        "name": _field(row, "name"),
+        "action": _field(row, "action"),
+        "target_weight_pct": _field(row, "target_weight_pct"),
+        "ref_close": _field(row, "ref_close"),
+        "limit_guard_price": _field(row, "limit_guard_price"),
+        "stop_loss_price": _field(row, "stop_loss_price"),
+        "rationale": _field(row, "rationale") or "",
+    }
+
+
+def _holding_row(row: Any) -> dict[str, Any]:
+    return {
+        "symbol": _field(row, "symbol"),
+        "name": _field(row, "name"),
+        "shares": _field(row, "shares"),
+        "avg_cost": _field(row, "avg_cost"),
+        "latest_price": _field(row, "latest_price"),
+        "market_value": _field(row, "market_value"),
+        "weight_pct": _field(row, "weight_pct"),
+        "daily_pnl": _field(row, "daily_pnl"),
+        "unrealized_pnl": _field(row, "unrealized_pnl"),
+        "unrealized_return_pct": _field(row, "unrealized_return_pct"),
+        "strategy_votes": _field(row, "strategy_votes"),
+        "consensus_target_weight_pct": _field(row, "consensus_target_weight_pct"),
+        "action_advice": _field(row, "action_advice"),
+        "advice_reason": _field(row, "advice_reason") or "",
+    }
+
+
+def _portfolio_summary(payload: Any) -> dict[str, Any]:
+    holdings = [_holding_row(row) for row in (_field(payload, "holdings") or [])]
+    counts = Counter(str(row.get("action_advice") or "") for row in holdings)
+    counts.pop("", None)
+    return {
+        "account_label": _field(payload, "account_label"),
+        "broker": _field(payload, "broker"),
+        "as_of_date": _iso(_field(payload, "as_of_date")),
+        "imported_at": _field(payload, "imported_at"),
+        "cash_cny": _field(payload, "cash_cny"),
+        "holdings_market_value": _field(payload, "holdings_market_value"),
+        "total_equity_cny": _field(payload, "total_equity_cny"),
+        "total_daily_pnl": _field(payload, "total_daily_pnl"),
+        "total_daily_return_pct": _field(payload, "total_daily_return_pct"),
+        "total_unrealized_pnl": _field(payload, "total_unrealized_pnl"),
+        "total_unrealized_return_pct": _field(payload, "total_unrealized_return_pct"),
+        "realized_pnl_from_trades": _field(payload, "realized_pnl_from_trades"),
+        "positions_count": _field(payload, "positions_count"),
+        "trades_count": _field(payload, "trades_count"),
+        "concentration_hhi": _field(payload, "concentration_hhi"),
+        "top3_weight_pct": _field(payload, "top3_weight_pct"),
+        "strategy_overlap_pct": _field(payload, "strategy_overlap_pct"),
+        "risk_flags": list(_field(payload, "risk_flags") or [])[:8],
+        "actions": dict(counts),
+        "holdings": holdings[:12],
+    }
+
+
+def quant_action_plan(budget_cny: float = 100000.0, as_of_date: str | None = None, max_items: int = 12) -> str:
+    def impl(rid: str) -> tuple[Any, dict[str, Any] | None]:
+        sid, as_of = T._snap(None)
+        when = T._d(as_of_date)
+        n = max(1, min(int(max_items), 100))
+        try:
+            plan = _svc().paper_advisor(budget_cny=float(budget_cny), as_of_date=when, max_items=n)
+        except (deps.NotFound, deps.InvalidArgument):
+            raise
+        except Exception as exc:  # noqa: BLE001 - unwired service or empty lake stays a degraded envelope
+            return _degraded(rid, sid, as_of, {
+                "available": False,
+                "reason": f"{type(exc).__name__}: {exc}"[:400],
+                "budget_cny": float(budget_cny),
+                "max_items": n,
+            })
+        full = _dump(plan)
+        art = E.spill_json(rid, "action_plan", full)
+        weather = _field(plan, "weather")
+        allocs = [_alloc_row(row) for row in (_field(plan, "fresh_allocations") or [])]
+        orders = [_order_row(row) for row in (_field(plan, "tomorrow_orders") or [])]
+        summary = {
+            "as_of_date": _iso(_field(plan, "as_of_date")),
+            "next_exec_date": _iso(_field(plan, "next_exec_date")),
+            "snapshot_id": _field(plan, "snapshot_id") or sid,
+            "budget_cny": _field(plan, "budget_cny"),
+            "summary_headline": _field(plan, "summary_headline") or "",
+            "cash_reserve_pct": _field(plan, "cash_reserve_pct"),
+            "cash_reserve_cny": _field(plan, "cash_reserve_cny"),
+            "risk_warnings": list(_field(plan, "risk_warnings") or [])[:8],
+            "weather": {
+                "regime_label": _field(weather, "regime_label"),
+                "risk_budget_pct": _field(weather, "risk_budget_pct"),
+                "headline": _field(weather, "headline") or "",
+                "rationale": _field(weather, "rationale") or "",
+                "defensive_allocation_pct": _field(weather, "defensive_allocation_pct"),
+            },
+            "allocation_count": len(allocs),
+            "allocations": allocs[:12],
+            "tomorrow_order_count": len(orders),
+            "tomorrow_orders": orders[:12],
+        }
+        snap = summary["snapshot_id"] or sid
+        return (
+            E.ok_envelope(
+                rid, snapshot_id=snap, as_of=summary["as_of_date"] or as_of, summary=summary,
+                preview=allocs[: E.PREVIEW_MAX_ROWS], artifact=art,
+            ),
+            full,
+        )
+
+    return T.run_tool("quant_action_plan", impl)
+
+
+def quant_ths_import(
+    holdings_text: str = "",
+    trades_text: str = "",
+    cash_cny: float = 0.0,
+    account_label: str = "tonghuashun_main",
+    broker: str = "tonghuashun",
+    replace_existing: bool = True,
+) -> str:
+    def impl(rid: str) -> tuple[Any, dict[str, Any] | None]:
+        sid, as_of = T._snap(None)
+        req = BrokerImportRequest(
+            account_label=account_label,
+            broker=broker,  # type: ignore[arg-type]
+            holdings_text=holdings_text or "",
+            trades_text=trades_text or "",
+            cash_cny=float(cash_cny),
+            replace_existing=bool(replace_existing),
+        )
+        try:
+            payload = _svc().broker_import(req)
+        except (deps.NotFound, deps.InvalidArgument):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return _degraded(rid, sid, as_of, {
+                "available": False,
+                "reason": f"{type(exc).__name__}: {exc}"[:400],
+                "account_label": account_label,
+                "broker": broker,
+            })
+        return _portfolio_envelope(rid, sid, as_of, payload, "ths_import")
+
+    return T.run_tool("quant_ths_import", impl)
+
+
+def quant_ths_evaluate(account_label: str = "tonghuashun_main") -> str:
+    def impl(rid: str) -> tuple[Any, dict[str, Any] | None]:
+        sid, as_of = T._snap(None)
+        try:
+            payload = _svc().broker_evaluate(account_label=account_label)
+        except (deps.NotFound, deps.InvalidArgument):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return _degraded(rid, sid, as_of, {
+                "available": False,
+                "reason": f"{type(exc).__name__}: {exc}"[:400],
+                "account_label": account_label,
+            })
+        return _portfolio_envelope(rid, sid, as_of, payload, "ths_evaluate")
+
+    return T.run_tool("quant_ths_evaluate", impl)
+
+
+def _portfolio_envelope(
+    rid: str, sid: str, as_of: str, payload: Any, artifact_name: str,
+) -> tuple[Any, dict[str, Any]]:
+    full = _dump(payload)
+    art = E.spill_json(rid, artifact_name, full)
+    summary = _portfolio_summary(payload)
+    snap = _field(payload, "snapshot_id") or sid
+    rows = summary["holdings"]
+    return (
+        E.ok_envelope(
+            rid, snapshot_id=snap, as_of=summary["as_of_date"] or as_of, summary=summary,
+            preview=rows[: E.PREVIEW_MAX_ROWS], artifact=art,
+        ),
+        full,
+    )
+
 
 # (tool name, implementation, description)
 _REGISTRY: list[tuple[str, Callable[..., str], str]] = [
@@ -86,6 +338,13 @@ _REGISTRY: list[tuple[str, Callable[..., str], str]] = [
      "Next-session signal sheet: symbol, name, action, target weight, reference close, limit guard, stop, expected fill chance, top indicator readings and rationale."),
     ("quant_sync_market_data", T.tool_sync_market_data,
      "Sync or check free-market (or legacy provider) bars. Returns the sync summary plus the current disk-budget headline. Requires approval. Never fabricates prices."),
+    # --- V5.0 action advisor + local Tonghuashun holdings (no live broker, no orders) ---
+    ("quant_action_plan", quant_action_plan,
+     "Today's fresh allocation plan: market-regime weather, suggested RMB and shares, limit-guard prices, and next-session delta orders. Proposal only; no orders are sent."),
+    ("quant_ths_import", quant_ths_import,
+     "Import Tonghuashun/MiniQMT CSV/TSV holdings and trade logs into the private local ledger and return a full mark-to-market evaluation. No live broker connection."),
+    ("quant_ths_evaluate", quant_ths_evaluate,
+     "Evaluate saved Tonghuashun/MiniQMT holdings against latest QuantLake prices and audited strategy consensus: P&L, HHI, overlap, and KEEP/ADD/TRIM/EXIT/BUY_NEW actions."),
 ]
 
 
@@ -104,7 +363,13 @@ def build_server() -> MCPServer:
     for name, fn, desc in _REGISTRY:
         server.add_tool(_threaded(fn), name=name, description=desc, structured_output=False)
     registered = [n for n, _, _ in _REGISTRY]
-    assert registered == MCP_TOOL_NAMES, f"tool registry drift: {registered} != {MCP_TOOL_NAMES}"
+    catalog = list(MCP_TOOL_NAMES)
+    if registered != catalog:
+        # API catalog publish can land slightly later; V5 names are still served.
+        missing = [name for name in V5_TOOL_NAMES if name not in catalog]
+        assert not (set(V5_TOOL_NAMES) & set(catalog)) and catalog + missing == registered, (
+            f"tool registry drift: {registered} != {catalog}"
+        )
     return server
 
 
