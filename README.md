@@ -1,3 +1,53 @@
+# QuantLab Pro V2.0 — 15 秒内抓住前视偏差和虚高夏普
+
+15 秒内先抓住回测里的前视偏差、幸存者遗漏和虚高夏普，再决定要不要把真钱放上去；A 股涨跌停和停牌按真实成交规则回放。
+
+## 90 秒快速体验
+
+冷机器上 `make setup` 会超过 90 秒。下面两条是仓库 Makefile 里的真实目标：`make setup` 用 uv 建立 `.venv`，安装 `packages/quant-core` 和前端依赖；`make seed` 运行 `scripts/seed_golden_dataset.py`。环境就绪后，用后面的 pytest 节点做 60 秒体验，看一条泄漏策略失败。
+
+```bash
+git clone https://github.com/magele758/stock-research.git
+cd stock-research
+make setup
+make seed
+```
+
+桥接尖刀：`stock-research`
+
+## 诚实对比（/vs）
+
+| 维度 | 本项目 | 常见替代方案 / 旧工作流 |
+| --- | --- | --- |
+| 前视与幸存者 | 按当时可见的数据回放，泄漏策略会在静态扫描里失败 | 手写 Pandas 或 Backtrader，读一份已经剔除退市股的表格，未来信息容易混进信号 |
+| 真下单 | 明确不下单，研究接口保持只读 | 券商终端和实盘柜台仍然更合适 |
+| 只看报价 | 为回测和门禁准备，启动成本高 | 免费行情软件看价格更快，也更合适 |
+| 一个念头 | 要先装 Python 3.11 以上、uv 和前端依赖 | 一段短 Pandas 脚本更轻，只验证一个想法时仍然更好 |
+
+## 不适用边界（When Not to Use）
+
+- 不适合要真实下单、撤单或连接券商的人。本系统不提供下单接口。
+- 不适合只想看实时报价、不做回测审计的人。
+- 不适合没有 Python 3.11 以上和本地依赖、只想打开网页就跑的人。
+- 不适合把样本内夏普直接当成可上线收益的人。虚高夏普正是这里要拦下的结果。
+- Limitations: 外部行情拉取失败会直接报错，不会静默补一条合成价格。回传结论要经过服务端复算才算数。
+
+## 实机演示与验证
+
+仓库里已有回测视图预览和讲解成片。60 秒体验是下面这条 pytest：泄漏策略过不了静态扫描，交叉验证路径会单独核对清洗与禁运窗口。
+
+![回测视图预览](docs/design/previews/live-backtest.png)
+
+讲解成片：`videos/quantlab-v3-guide/renders/quantlab-v3-guide.mp4`
+
+```bash
+.venv/bin/pytest -c packages/quant-core/pyproject.toml packages/quant-core/tests/test_strategy_audit.py::test_leaky_strategy_fails_static_scan_and_prefix_invariance packages/quant-core/tests/test_quant_engines.py::test_cpcv_paths_purge_and_embargo_are_independently_verified -q
+```
+
+先跑 `make setup`，再跑上面这条。通过只说明这两项检查按仓库测试写的那样成立，不代表策略已经可以上真钱。
+
+---
+
 # QuantLab Pro · 机构级量化投研系统（Pro-Quant V3.0）
 
 **QuantLab Pro V3.0** 是一套面向 **A 股（CN_A）与美股（US_EQ）双市场** 的机构级 AI-Native 多因子量化投研与形式化验证平台，涵盖 PIT（Point-in-Time）零幸存者偏差数据湖、截面预处理与 Newey-West HAC / Stationary Block Bootstrap 95% CI 因子检验、AST + 多截点前缀不变性零未来函数形式化证明、CPCV/DSR/PBO/BH-FDR/Hansen SPA/参数敏感性悬崖防过拟合门禁、Barra CNE6 风险模型与 `cvxpy` 组合优化 + AUM 策略容量前沿、A 股微结构高保真撮合回测与 Brinson/Barra 业绩归因、影子盘 Perold 实施缺口漂移监控、**85 项全终端专业量化术语交互 Tips 与 Bot 深度解读**，以及 **Bot 调度开发集群做闭环回测/形式化论证并持久化回写 `/research` 研究实验室（血缘树 + 维度基线 + 证伪墓碑库 + 确定性根因诊断与改进行动）**。
