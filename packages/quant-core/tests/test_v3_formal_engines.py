@@ -27,7 +27,9 @@ from quant_core.schemas import (
     RegimeAnalysisRequest,
     ResearchDispatchRequest,
 )
-from quant_core.validation.cpcv import run_cpcv_gate
+from quant_core.lake.registry import QuantRegistry
+from quant_core.validation.cpcv import quant_run_cpcv_gate, run_cpcv_gate
+from quant_core.validation.trials import InsufficientEvidenceError
 from quant_core.validation.diagnosis import generate_diagnosis_and_guidance
 from quant_core.validation.formal import (
     benjamini_hochberg_fdr,
@@ -371,3 +373,30 @@ def test_optimizer_and_backtest_emit_numerical_invariants(bars):
     }
     assert all(check["passed"] for check in tested.invariants), tested.invariants
     assert len(tested.capacity_frontier["points"]) == 6
+
+
+def test_ledger_rejects_understated_trial_count_after_thirty_tombstones(tmp_path) -> None:
+    registry = QuantRegistry(db_path=tmp_path / "registry.db")
+    family_id = "FAM-LEDGER-M"
+    for index in range(30):
+        registry.save_tombstone(
+            tombstone_id=f"TOMB-M-{index:02d}",
+            family_id=family_id,
+            factor_id=f"alpha_{index:02d}",
+            expression=f"pl.col('close').shift({index + 1})",
+            universe_id="CSI500",
+            snapshot_id="snap-ledger",
+            failure_code="DSR_FAIL",
+            lesson_summary="falsified trial",
+        )
+    ledger_m = registry.family_trial_count(family_id)
+    assert ledger_m >= 30
+    req = CpcvRequest(experiment_id="EXP-UNDERSTATE", trial_count_m=1, snapshot_id="snap-ledger")
+    with pytest.raises(InsufficientEvidenceError, match="INSUFFICIENT_EVIDENCE"):
+        quant_run_cpcv_gate(
+            np.zeros((4, 1)),
+            [date(2024, 1, 2) + timedelta(days=i) for i in range(4)],
+            req,
+            registry=registry,
+            family_id=family_id,
+        )

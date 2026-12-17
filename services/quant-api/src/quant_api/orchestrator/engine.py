@@ -481,7 +481,17 @@ class ClusterResearchOrchestrator:
                 duplicate_blocked=False,
             )
 
-        effective_m = req.trial_count_m + (5 if dup_scan["ast_hit"] else 0)
+        from quant_core.validation.trials import InsufficientEvidenceError
+
+        fam = getattr(req, "family_id", None)
+        ledger_m = (
+            reg.family_trial_count(fam, expression=getattr(req, "expression", None)) if fam else 1
+        )
+        if int(req.trial_count_m) < int(ledger_m):
+            raise InsufficientEvidenceError(
+                f"INSUFFICIENT_EVIDENCE: trial_count_m={req.trial_count_m} < ledger m={ledger_m}; refusing DSR"
+            )
+        effective_m = max(int(req.trial_count_m), int(ledger_m))
         if async_mode:
             with self._slot_lock:
                 self._queued_slots[req.target_cluster] = self._queued_slots.get(req.target_cluster, 0) + 1
@@ -654,6 +664,15 @@ class ClusterResearchOrchestrator:
                     metrics_summary={"error": err_msg, "retryable": not isinstance(exc, AdapterSecurityError)},
                     auto_tombstone=False,
                 )
+            # Finalize can commit a terminal status and then raise (tombstone /
+            # proof gate) before the success path emits. SSE listeners must
+            # still observe a terminal frame.
+            already = [
+                ev
+                for ev in reg.list_study_events(study_id, after_seq=0, limit=5000)
+                if ev.event_type == "terminal"
+            ]
+            if not already:
                 self._emit_event(
                     study_id,
                     "PUBLISHED",
@@ -783,7 +802,7 @@ class ClusterResearchOrchestrator:
         cursor = int(after_seq)
         deadline = time.monotonic() + max_seconds
         while True:
-            events = reg.list_study_events(study_id, after_seq=cursor)
+            events = reg.list_study_events(study_id, after_seq=cursor, limit=5000)
             saw_terminal = False
             for ev in events:
                 yield _sse_frame(ev)
@@ -794,11 +813,15 @@ class ClusterResearchOrchestrator:
                 return
             study = reg.get_study(study_id, include_lineage=False, include_events=False, include_notes=False)
             if study is not None and study.status in TERMINAL_STUDY_STATUSES:
-                # Drain any final events written just before terminal status
-                for ev in reg.list_study_events(study_id, after_seq=cursor):
+                # Status commits before the terminal SSE row. Drain, but do not
+                # close the stream until that frame is visible (or the deadline).
+                for ev in reg.list_study_events(study_id, after_seq=cursor, limit=5000):
                     yield _sse_frame(ev)
                     cursor = ev.seq
-                return
+                    if ev.event_type == "terminal":
+                        saw_terminal = True
+                if saw_terminal:
+                    return
             if time.monotonic() >= deadline:
                 yield f"event: timeout\ndata: {json.dumps({'study_id': study_id, 'last_seq': cursor})}\n\n"
                 return

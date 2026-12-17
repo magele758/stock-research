@@ -188,7 +188,8 @@ CREATE TABLE IF NOT EXISTS falsified_tombstones (
     keywords_json TEXT NOT NULL DEFAULT '[]',
     memory_line TEXT NOT NULL,
     created_by TEXT NOT NULL DEFAULT 'orchestrator',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    family_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS study_events (
@@ -521,6 +522,11 @@ class QuantRegistry:
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(REGISTRY_SCHEMA_SQL)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(falsified_tombstones)")}
+            if cols and "family_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE falsified_tombstones ADD COLUMN family_id TEXT NOT NULL DEFAULT ''"
+                )
 
     # ------------------------------------------------------------------
     # Snapshots (V2 preserved 100%)
@@ -581,9 +587,15 @@ class QuantRegistry:
             return self._row_to_snapshot(row) if row is not None else None
 
     def get_latest_snapshot(self) -> DatasetSnapshot | None:
+        """Latest snapshot whose QA status is not ``fail`` (failed publishes never become current)."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM snapshots ORDER BY created_at DESC, as_of DESC, snapshot_id DESC LIMIT 1"
+                """
+                SELECT * FROM snapshots
+                WHERE qa_status != 'fail'
+                ORDER BY created_at DESC, as_of DESC, snapshot_id DESC
+                LIMIT 1
+                """
             ).fetchone()
             return self._row_to_snapshot(row) if row is not None else None
 
@@ -1556,6 +1568,81 @@ class QuantRegistry:
             ).fetchone()
         return int(row["cnt"]) if row is not None else 0
 
+    def _family_link_sql(self) -> str:
+        return """
+            COALESCE(NULLIF(t.family_id, ''), s.family_id) = ?
+        """
+
+    def _recorded_trial_m(self, conn: sqlite3.Connection, family_id: str) -> int:
+        """Real multiple-testing burden of a family: stored ``trial_count_m`` or row counts."""
+        exp = conn.execute(
+            """
+            SELECT COUNT(*) AS c, COALESCE(MAX(trial_count_m), 0) AS m
+            FROM experiments WHERE family_id = ?
+            """,
+            (family_id,),
+        ).fetchone()
+        tomb = conn.execute(
+            f"""
+            SELECT COUNT(*) AS c
+            FROM falsified_tombstones t
+            LEFT JOIN research_studies s ON s.study_id = t.study_id
+            WHERE {self._family_link_sql()}
+            """,
+            (family_id,),
+        ).fetchone()
+        exp_n = int(exp["c"]) if exp is not None else 0
+        exp_m = int(exp["m"]) if exp is not None else 0
+        tomb_n = int(tomb["c"]) if tomb is not None else 0
+        return max(exp_m, exp_n + tomb_n)
+
+    def family_trial_count(self, family_id: str, expression: str | None = None) -> int:
+        """Ledger trial count for one family.
+
+        Counts ``experiments`` rows + ``falsified_tombstones`` rows + at least 1
+        for the expression under test. Uses the family's stored ``trial_count_m``
+        when that is larger than the row count. An AST fingerprint that hits a
+        different family adds that family's real ``trial_count_m``.
+        """
+        with self._connect() as conn:
+            exp = conn.execute(
+                "SELECT COUNT(*) AS c FROM experiments WHERE family_id = ?",
+                (family_id,),
+            ).fetchone()
+            tomb = conn.execute(
+                f"""
+                SELECT COUNT(*) AS c
+                FROM falsified_tombstones t
+                LEFT JOIN research_studies s ON s.study_id = t.study_id
+                WHERE {self._family_link_sql()}
+                """,
+                (family_id,),
+            ).fetchone()
+            exp_n = int(exp["c"]) if exp is not None else 0
+            tomb_n = int(tomb["c"]) if tomb is not None else 0
+            # Row count of experiments + tombstones, plus this new expression.
+            # Stored trial_count_m is applied only when an AST hit names another family.
+            total = exp_n + tomb_n + 1
+            if not expression:
+                return total
+            ast_fp = compute_ast_fingerprint(expression)
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT COALESCE(NULLIF(t.family_id, ''), s.family_id) AS fam
+                FROM falsified_tombstones t
+                LEFT JOIN research_studies s ON s.study_id = t.study_id
+                WHERE t.ast_fingerprint = ?
+                  AND COALESCE(NULLIF(t.family_id, ''), s.family_id) IS NOT NULL
+                  AND COALESCE(NULLIF(t.family_id, ''), s.family_id) != ?
+                """,
+                (ast_fp, family_id),
+            ).fetchall()
+            for row in rows:
+                fam = row["fam"]
+                if fam:
+                    total += self._recorded_trial_m(conn, str(fam))
+            return total
+
     # ------------------------------------------------------------------
     # Dimension Baselines (5-dimension cached per snapshot + universe)
     # ------------------------------------------------------------------
@@ -1683,6 +1770,7 @@ class QuantRegistry:
         keywords: list[str] | None = None,
         tombstone_id: str | None = None,
         created_by: str = "orchestrator",
+        family_id: str | None = None,
     ) -> FalsifiedTombstoneRecord:
         eh = compute_expr_hash(expression)
         ast_fp = compute_ast_fingerprint(expression)
@@ -1694,6 +1782,15 @@ class QuantRegistry:
             else extract_keywords(factor_id, hypothesis_text or lesson_summary)
         )
         metrics = dict(failure_metrics or {})
+        resolved_family = family_id or ""
+        if not resolved_family and study_id:
+            with self._connect() as conn:
+                parent = conn.execute(
+                    "SELECT family_id FROM research_studies WHERE study_id = ?",
+                    (study_id,),
+                ).fetchone()
+                if parent is not None and parent["family_id"]:
+                    resolved_family = str(parent["family_id"])
         mem_line = format_tombstone_memory_line(
             factor_id=factor_id,
             expr_hash=eh,
@@ -1710,14 +1807,15 @@ class QuantRegistry:
                     tombstone_id, study_id, factor_id, expression, expr_hash,
                     ast_fingerprint, universe_id, snapshot_id, failure_code,
                     failure_metrics_json, lesson_summary, keywords_json,
-                    memory_line, created_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    memory_line, created_by, created_at, family_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(tombstone_id) DO UPDATE SET
                     failure_code = excluded.failure_code,
                     failure_metrics_json = excluded.failure_metrics_json,
                     lesson_summary = excluded.lesson_summary,
                     keywords_json = excluded.keywords_json,
-                    memory_line = excluded.memory_line
+                    memory_line = excluded.memory_line,
+                    family_id = excluded.family_id
                 """,
                 (
                     tid,
@@ -1735,6 +1833,7 @@ class QuantRegistry:
                     mem_line,
                     created_by,
                     now,
+                    resolved_family,
                 ),
             )
         return FalsifiedTombstoneRecord(

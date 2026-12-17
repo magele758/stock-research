@@ -240,7 +240,10 @@ def _fallback_formal_verification(
                 centered = means - float(np.mean(means))
                 obs = float(np.mean(rets))
                 boot_p = float(np.mean(np.abs(centered) >= abs(obs)))
-                fdr_q = min(1.0, boot_p * max(1, req.trial_count_m))
+                from quant_core.validation.formal import benjamini_hochberg_fdr
+
+                fdr = benjamini_hochberg_fdr([float(min(1.0, max(0.0, boot_p)))], max(1, int(req.trial_count_m)))
+                fdr_q = float(fdr["q_values"][0])
                 boot_status = "pass" if lo > 0 else "warn"
                 checks.append(
                     ProofCheckItem(
@@ -993,7 +996,7 @@ def run_deterministic_verification_pipeline(
     registry.update_study(study_id, stages=stages)
 
     # Load frozen PIT bars & optional financials
-    bars_df = lake.load_bars(universe_id, None, None, snapshot.snapshot_id)
+    bars_df = lake.load_bars(universe_id, None, None, snapshot.snapshot_id, decision_at=snapshot.as_of)
     if bars_df is None or bars_df.is_empty():
         raise deps.ServiceUnavailable(
             f"no bars for universe {universe_id} in snapshot {snapshot.snapshot_id}",
@@ -1006,8 +1009,14 @@ def run_deterministic_verification_pipeline(
         pit_df = None
 
     # Accumulate family trial count so p-hacking cannot hide failed attempts
-    family_trials = registry.count_family_trials(study_before.family_id, snapshot.snapshot_id)
-    effective_m = max(int(trial_count_m), family_trials)
+    from quant_core.validation.trials import InsufficientEvidenceError
+
+    ledger_m = registry.family_trial_count(study_before.family_id, expression)
+    if int(trial_count_m) < ledger_m:
+        raise InsufficientEvidenceError(
+            f"INSUFFICIENT_EVIDENCE: trial_count_m={trial_count_m} < ledger m={ledger_m}; refusing DSR"
+        )
+    effective_m = max(int(trial_count_m), ledger_m)
 
     # Step 2 · Formal Verification (with AST pre-check to short-circuit toxic expressions cleanly)
     _move("VERIFYING", "FORMAL_VERIFY", 25, "Running deterministic FormalVerificationEngine (T1-T4)")
@@ -1245,7 +1254,7 @@ def run_deterministic_verification_pipeline(
                 bt_bars = bars_df.filter(pl.col("trade_date") >= warm)
                 bt_bench_hist = bench_hist.filter(pl.col("trade_date") >= warm)
                 try:
-                    corp_df = lake.load_corp_actions(snapshot.snapshot_id)
+                    corp_df = lake.load_corp_actions(snapshot.snapshot_id, decision_at=snapshot.as_of)
                 except Exception:  # noqa: BLE001
                     corp_df = None
                 bench_frame = service._bench_frame(bt_bars, bt_bench_hist)

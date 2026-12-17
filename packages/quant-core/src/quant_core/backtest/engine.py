@@ -11,7 +11,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from itertools import pairwise
 from math import ceil, isfinite, sqrt
@@ -250,11 +250,25 @@ class _CorporateEvent:
     extra_shares: float
 
 
+def _as_utc(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, 23, 59, 59, tzinfo=UTC)
+    if isinstance(value, str) and value.strip():
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return None
+
+
 def _corporate_events(
     actions: pl.DataFrame | None,
     sessions: list[date],
     index: dict[str, int],
     lookup: dict[str, set[str]],
+    decision_at: datetime | date | None = None,
 ) -> tuple[dict[date, list[_CorporateEvent]], dict[date, list[_CorporateEvent]]]:
     ex_events: dict[date, list[_CorporateEvent]] = defaultdict(list)
     record_events: dict[date, list[_CorporateEvent]] = defaultdict(list)
@@ -274,6 +288,10 @@ def _corporate_events(
             seen[action_id] = row
         ex_date = as_date(row["ex_date"])
         if ex_date not in sessions:
+            continue
+        announced = _as_utc(row.get("announced_at"))
+        clock = _as_utc(decision_at)
+        if announced is not None and clock is not None and announced > clock:
             continue
         pay_date = as_date(row.get("pay_date") or ex_date)
         record_date = as_date(row.get("record_date") or ex_date)
@@ -627,6 +645,8 @@ def run_backtest(
     signals_df: pl.DataFrame,
     bench_df: pl.DataFrame,
     req: BacktestRequest,
+    *,
+    decision_at: datetime | date | None = None,
 ) -> BacktestResult:
     """Replay a long-only close target panel over raw equity market bars.
 
@@ -685,7 +705,9 @@ def run_backtest(
         | {key for weights in prior_benchmark_targets.values() for key in weights}
     )
     asset_index = {key: i for i, key in enumerate(assets)}
-    ex_events, record_events = _corporate_events(corp_actions_df, sessions, asset_index, symbol_lookup)
+    ex_events, record_events = _corporate_events(
+        corp_actions_df, sessions, asset_index, symbol_lookup, decision_at
+    )
 
     risk_panel = panel.with_columns(pl.col("listing_id").alias("symbol"))
     if index_returns:
