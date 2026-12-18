@@ -102,7 +102,15 @@ class FakeLake:
         return [SNAPSHOT] if self.with_snapshot else []
 
     # -- data
-    def load_bars(self, universe_id, start_date=None, end_date=None, snapshot_id=None) -> pl.DataFrame:
+    def load_bars(
+        self,
+        universe_id,
+        start_date=None,
+        end_date=None,
+        snapshot_id=None,
+        decision_at=None,
+        availability_mode=None,
+    ) -> pl.DataFrame:
         rows = []
         for si, sym in enumerate(SYMBOLS):
             rng = _rng(sym)
@@ -125,7 +133,7 @@ class FakeLake:
     def load_pit_financials(self, as_of, snapshot_id=None, availability_mode=None) -> pl.DataFrame:
         return pl.DataFrame({"symbol": [], "metric_code": []})
 
-    def load_corp_actions(self, snapshot_id=None) -> pl.DataFrame:
+    def load_corp_actions(self, snapshot_id=None, decision_at=None) -> pl.DataFrame:
         return pl.DataFrame({"symbol": [], "ex_date": []})
 
     def load_universe_constituents(self, universe_id, as_of_date, snapshot_id=None) -> list[UniverseMember]:

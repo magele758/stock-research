@@ -88,6 +88,7 @@ _BAR_SCHEMA: dict[str, pl.DataType] = {
     "free_float_market_cap": pl.Float64,
     "source_id": pl.Utf8,
     "available_at": pl.Datetime("us", "UTC"),
+    "availability_mode": pl.Utf8,
     "quality_state": pl.Utf8,
 }
 
@@ -400,6 +401,13 @@ def build_canonical_tables(
             if cap is None or cap <= 0:
                 cap = max(close, 0.01) * 1e8
             trade_date = _as_date(item["trade_date"])
+            vendor_available = _vendor_available_at(item.get("available_at"))
+            if vendor_available is None:
+                availability_mode = "unknown"
+                available_at = None
+            else:
+                availability_mode = "strict_public"
+                available_at = vendor_available
             published.append(
                 {
                     "listing_id": listing_id,
@@ -422,7 +430,8 @@ def build_canonical_tables(
                     "float_market_cap": float(cap),
                     "free_float_market_cap": float(cap),
                     "source_id": str(item["source_id"] or "tencent_free"),
-                    "available_at": datetime(trade_date.year, trade_date.month, trade_date.day, 7, 0, tzinfo=UTC),
+                    "available_at": available_at,
+                    "availability_mode": availability_mode,
                     "quality_state": "observed",
                 }
             )
@@ -986,6 +995,28 @@ def _dedupe(symbols: list[str]) -> list[str]:
             seen.add(symbol)
             out.append(symbol)
     return out
+
+
+def _vendor_available_at(raw: Any) -> datetime | None:
+    """Use only a timestamp the vendor response actually carried.
+
+    Do not invent ``07:00 UTC`` or ``datetime.now()``. A missing timestamp stays
+    missing and the row is marked ``availability_mode='unknown'``.
+    """
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, datetime):
+        return raw.astimezone(UTC) if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
+    if isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day, tzinfo=UTC)
+    text = str(raw).strip()
+    if not text or text.lower() in {"nat", "none", "null", "nan"}:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _as_date(value: Any) -> date:

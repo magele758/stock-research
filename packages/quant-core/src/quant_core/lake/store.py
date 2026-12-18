@@ -61,6 +61,12 @@ PIT_BAR_COLUMNS: tuple[str, ...] = (
 )
 
 
+# Immutable snapshot files are hashed and scanned many times per process.
+# Keyed by path + mtime + size so a rewritten or tampered parquet is rechecked.
+_VERIFIED_SHA: set[tuple[str, int, int, str]] = set()
+_PIT_CLOCK_SCANNED: set[tuple[str, int, int, str]] = set()
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -89,6 +95,56 @@ def _default_db_path(root_dir: Path) -> Path:
     if root_dir.name == "quant-lake":
         return root_dir.parent / "state" / "quant_registry.db"
     return root_dir / "state" / "quant_registry.db"
+
+
+def _parquet_columns(path: Path) -> set[str]:
+    return set(pl.scan_parquet(path).collect_schema().names())
+
+
+def _empty_pit_bars() -> pl.DataFrame:
+    return pl.DataFrame(
+        schema={
+            "listing_id": pl.Utf8,
+            "symbol": pl.Utf8,
+            "name": pl.Utf8,
+            "market": pl.Utf8,
+            "board": pl.Utf8,
+            "trade_date": pl.Date,
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "pre_close": pl.Float64,
+            "vwap": pl.Float64,
+            "volume_shares": pl.Int64,
+            "amount_ccy": pl.Float64,
+            "adj_factor": pl.Float64,
+            "up_limit": pl.Float64,
+            "down_limit": pl.Float64,
+            "is_suspended": pl.Boolean,
+            "is_st": pl.Boolean,
+            "float_market_cap": pl.Float64,
+            "industry_l1": pl.Utf8,
+        }
+    )
+
+
+def _empty_corp_actions() -> pl.DataFrame:
+    return pl.DataFrame(
+        schema={
+            "action_id": pl.Utf8,
+            "listing_id": pl.Utf8,
+            "symbol": pl.Utf8,
+            "ex_date": pl.Date,
+            "record_date": pl.Date,
+            "pay_date": pl.Date,
+            "cash_dividend_per_share": pl.Float64,
+            "split_ratio": pl.Float64,
+            "bonus_share_ratio": pl.Float64,
+            "announced_at": pl.Datetime("us", "UTC"),
+            "source_id": pl.Utf8,
+        }
+    )
 
 
 def _duckdb_query_polars(sql: str, params: list[Any]) -> pl.DataFrame:
@@ -149,6 +205,19 @@ class QuantLake:
             raise ValueError(f"Manifest path escapes lake root: {rel}")
         if not resolved.exists():
             raise FileNotFoundError(f"Canonical parquet missing on disk: {resolved}")
+        expected = (manifest.get("tables") or {}).get(table, {}).get("sha256")
+        if not expected:
+            raise ValueError(f"SHA-256 missing for table '{table}' in snapshot '{snapshot_id}' manifest")
+        stat = resolved.stat()
+        cache_key = (str(resolved), stat.st_mtime_ns, stat.st_size, str(expected))
+        if cache_key not in _VERIFIED_SHA:
+            actual = _sha256_file(resolved)
+            if actual != expected:
+                raise ValueError(
+                    f"SHA-256 mismatch for table '{table}' in snapshot '{snapshot_id}': "
+                    f"manifest {expected} != file {actual}"
+                )
+            _VERIFIED_SHA.add(cache_key)
         return resolved
 
     def _resolve_snapshot_id(self, snapshot_id: str | None) -> str:
@@ -257,6 +326,20 @@ class QuantLake:
             source_provenance=source_provenance or [],
         )
 
+        if qa_report is not None and qa_report.overall_status == "fail":
+            reasons = [f"{c.check_id}: {c.detail}" for c in qa_report.checks if c.status == "fail"]
+            if not reasons:
+                reasons = ["overall_status=fail"]
+            self.quarantine_batch(
+                "snapshot_qa",
+                snapshot_id,
+                tables.get("bar_raw_1d", pl.DataFrame()),
+                reasons,
+            )
+            self.registry.save_qa_run(qa_report)
+            self._discard_table_files(table_files)
+            return snapshot
+
         manifest_doc = {
             **manifest_core,
             "manifest_sha256": manifest_sha256,
@@ -274,6 +357,16 @@ class QuantLake:
         if qa_report is not None:
             self.registry.save_qa_run(qa_report)
         return snapshot
+
+    def _discard_table_files(self, table_files: dict[str, list[Path]]) -> None:
+        """Drop canonical parquet written for a QA-failed publish so it cannot become latest."""
+        for paths in table_files.values():
+            for path in paths:
+                if path.exists():
+                    path.unlink()
+                parent = path.parent
+                if parent.exists() and parent.is_dir() and not any(parent.iterdir()):
+                    parent.rmdir()
 
     def quarantine_batch(
         self,
@@ -325,25 +418,79 @@ class QuantLake:
             snaps = self.registry.list_snapshots()
         return snaps
 
+    def _decision_clock(self, snapshot_id: str, decision_at: datetime | date | None) -> datetime:
+        """Decision clock. Callers that omit it stay on the frozen snapshot ``as_of``."""
+        if decision_at is not None:
+            return _normalize_as_of_utc(decision_at)
+        snap = self.registry.get_snapshot(snapshot_id)
+        if snap is not None:
+            return _normalize_as_of_utc(snap.as_of)
+        manifest = self._read_manifest(snapshot_id)
+        return _normalize_as_of_utc(datetime.fromisoformat(str(manifest["as_of"])))
+
     def load_bars(
         self,
         universe_id: str = "CSI500",
         start_date: date | None = None,
         end_date: date | None = None,
         snapshot_id: str | None = None,
+        decision_at: datetime | date | None = None,
+        availability_mode: AvailabilityMode | str = AvailabilityMode.STRICT_PUBLIC,
     ) -> pl.DataFrame:
-        """Load PIT daily bar panel joined with lifecycle, Shenwan industry, and dynamic universe membership."""
+        """Load PIT daily bar panel joined with lifecycle, Shenwan industry, and dynamic universe membership.
+
+        A bar enters the panel only when ``available_at <= decision_at``. Rows with a
+        missing ``available_at``, or ``availability_mode='unknown'`` under
+        ``strict_public``, are quarantined and excluded. ``decision_at`` defaults to
+        the snapshot ``as_of``.
+        """
         sid = self._resolve_snapshot_id(snapshot_id)
         bar_path = self._resolve_table_path(sid, "bar_raw_1d")
         life_path = self._resolve_table_path(sid, "instrument_lifecycle")
         ind_path = self._resolve_table_path(sid, "industry_membership")
         uni_path = self._resolve_table_path(sid, "universe_member")
+        mode = (
+            availability_mode
+            if isinstance(availability_mode, AvailabilityMode)
+            else AvailabilityMode(str(availability_mode))
+        )
+        clock = self._decision_clock(sid, decision_at)
+        bar_cols = _parquet_columns(bar_path)
+        if "available_at" not in bar_cols:
+            self.quarantine_batch(
+                "bar_raw_1d",
+                f"missing-available-at-{sid}",
+                pl.read_parquet(bar_path),
+                ["available_at missing or empty"],
+            )
+            return _empty_pit_bars()
+        bar_stat = bar_path.stat()
+        bar_scan_key = (str(bar_path), bar_stat.st_mtime_ns, bar_stat.st_size, "available_at")
+        if bar_scan_key not in _PIT_CLOCK_SCANNED:
+            unavailable_sql = "SELECT * FROM read_parquet(?) WHERE available_at IS NULL"
+            if "availability_mode" in bar_cols:
+                unavailable_sql += " OR lower(CAST(availability_mode AS VARCHAR)) = 'unknown'"
+            unavailable = _duckdb_query_polars(unavailable_sql, [str(bar_path)])
+            if unavailable.height:
+                self.quarantine_batch(
+                    "bar_raw_1d",
+                    f"missing-available-at-{sid}",
+                    unavailable,
+                    ["available_at missing or empty", "availability_mode=unknown"],
+                )
+            _PIT_CLOCK_SCANNED.add(bar_scan_key)
 
         where_clauses: list[str] = [
             "b.trade_date >= l.list_date",
             "(l.delist_date IS NULL OR b.trade_date <= l.delist_date)",
+            "b.available_at IS NOT NULL",
+            "b.available_at <= ?",
         ]
-        params: list[Any] = [str(bar_path), str(life_path), str(ind_path)]
+        params: list[Any] = [str(bar_path), str(life_path), str(ind_path), clock]
+        if "availability_mode" in bar_cols and mode == AvailabilityMode.STRICT_PUBLIC:
+            where_clauses.append(
+                "(b.availability_mode IS NULL OR lower(CAST(b.availability_mode AS VARCHAR)) != 'unknown')"
+            )
 
         uni_clean = (universe_id or "").strip()
         if uni_clean and uni_clean.upper() != "ALL":
@@ -482,11 +629,42 @@ class QuantLake:
         listing_id: str | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
+        decision_at: datetime | date | None = None,
     ) -> pl.DataFrame:
+        """Corporate actions known at ``decision_at`` (default: snapshot ``as_of``).
+
+        Actions with ``announced_at`` after the decision clock, or with no
+        announcement timestamp, do not enter that session's NAV.
+        """
         sid = self._resolve_snapshot_id(snapshot_id)
         path = self._resolve_table_path(sid, "corp_action")
-        clauses: list[str] = ["1=1"]
-        params: list[Any] = [str(path)]
+        clock = self._decision_clock(sid, decision_at)
+        cols = _parquet_columns(path)
+        if "announced_at" not in cols:
+            self.quarantine_batch(
+                "corp_action",
+                f"missing-announced-at-{sid}",
+                pl.read_parquet(path),
+                ["announced_at missing or empty"],
+            )
+            return _empty_corp_actions()
+        corp_stat = path.stat()
+        corp_scan_key = (str(path), corp_stat.st_mtime_ns, corp_stat.st_size, "announced_at")
+        if corp_scan_key not in _PIT_CLOCK_SCANNED:
+            missing = _duckdb_query_polars(
+                "SELECT * FROM read_parquet(?) WHERE announced_at IS NULL",
+                [str(path)],
+            )
+            if missing.height:
+                self.quarantine_batch(
+                    "corp_action",
+                    f"missing-announced-at-{sid}",
+                    missing,
+                    ["announced_at missing or empty"],
+                )
+            _PIT_CLOCK_SCANNED.add(corp_scan_key)
+        clauses: list[str] = ["announced_at IS NOT NULL", "announced_at <= ?"]
+        params: list[Any] = [str(path), clock]
         if listing_id is not None:
             clauses.append("listing_id = ?")
             params.append(listing_id)

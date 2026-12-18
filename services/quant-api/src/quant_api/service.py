@@ -80,8 +80,17 @@ MAX_JOB_FACTORS = 12
 
 
 def _pin(req: Any) -> tuple[Any, DatasetSnapshot]:
-    """Resolve the snapshot and return (request pinned to it, snapshot)."""
+    """Resolve the snapshot and return (request pinned to it, snapshot).
+
+    Research entry refuses any snapshot whose QA status is not ``pass``.
+    """
     snap = deps.require_snapshot(getattr(req, "snapshot_id", None))
+    qa = getattr(snap, "qa_status", "pass")
+    if qa != "pass":
+        raise ServiceUnavailable(
+            f"snapshot {snap.snapshot_id} qa_status={qa}; research entry requires qa_status=pass",
+            code="INSUFFICIENT_EVIDENCE",
+        )
     return req.model_copy(update={"snapshot_id": snap.snapshot_id}), snap
 
 
@@ -103,7 +112,10 @@ def _snapshot_end(snap: DatasetSnapshot, end: date | None = None) -> date:
 
 def _load_bars(universe_id: str, snap: DatasetSnapshot, start: date | None, end: date | None) -> pl.DataFrame:
     lake = deps.get_lake()
-    df = lake.load_bars(universe_id, start, end, snap.snapshot_id)
+    kwargs: dict[str, Any] = {}
+    if "decision_at" in inspect.signature(lake.load_bars).parameters:
+        kwargs["decision_at"] = snap.as_of
+    df = lake.load_bars(universe_id, start, end, snap.snapshot_id, **kwargs)
     if df is None or df.height == 0:
         raise ServiceUnavailable(
             f"no bars for universe {universe_id} in snapshot {snap.snapshot_id} "
@@ -111,6 +123,22 @@ def _load_bars(universe_id: str, snap: DatasetSnapshot, start: date | None, end:
             code="INSUFFICIENT_EVIDENCE",
         )
     return df
+
+
+def _ledger_trial_count(experiment_id: str) -> int | None:
+    """Server-side family trial count. Missing ledger support leaves the caller unchanged."""
+    try:
+        lake = deps.get_lake()
+        registry = getattr(lake, "registry", None)
+        if registry is None or not hasattr(registry, "family_trial_count"):
+            return None
+        exp = registry.get_experiment(experiment_id) if hasattr(registry, "get_experiment") else None
+        family_id = getattr(exp, "family_id", None) if exp is not None else None
+        if not family_id:
+            return None
+        return int(registry.family_trial_count(family_id))
+    except Exception:  # noqa: BLE001 - fakes and cold lakes have no research ledger
+        return None
 
 
 def _load_risk_bars(universe_id: str, snap: DatasetSnapshot) -> pl.DataFrame:
@@ -513,7 +541,16 @@ def run_cpcv(req: CpcvRequest, progress: ProgressFn | None = None) -> CpcvResult
     _, rec = _experiment_factors(req.experiment_id)
     universe_id = rec.universe_id if rec else "CSI500"
     dates, matrix, base, cand = candidate_returns(req.experiment_id, universe_id, snap, req.trial_count_m, progress)
-    res = val.run_cpcv_gate(matrix, dates, req, base)
+    ledger_m = _ledger_trial_count(req.experiment_id)
+    if ledger_m is not None and int(req.trial_count_m) < ledger_m:
+        raise ServiceUnavailable(
+            f"INSUFFICIENT_EVIDENCE: trial_count_m={req.trial_count_m} < ledger m={ledger_m}; refusing DSR",
+            code="INSUFFICIENT_EVIDENCE",
+        )
+    gate_kwargs: dict[str, Any] = {}
+    if "ledger_trial_count" in inspect.signature(val.run_cpcv_gate).parameters:
+        gate_kwargs["ledger_trial_count"] = ledger_m
+    res = val.run_cpcv_gate(matrix, dates, req, base, **gate_kwargs)
     # persist the outcome in the experiment registry
     ann = float(np.mean(matrix[:, 0]) * 252.0 * 100.0)
     now = datetime.now(UTC)
@@ -715,11 +752,17 @@ def run_backtest(req: BacktestRequest, progress: ProgressFn | None = None) -> Ba
     if progress:
         progress(40)
     try:
-        corp = lake.load_corp_actions(snap.snapshot_id)
+        corp_kwargs: dict[str, Any] = {}
+        if "decision_at" in inspect.signature(lake.load_corp_actions).parameters:
+            corp_kwargs["decision_at"] = snap.as_of
+        corp = lake.load_corp_actions(snap.snapshot_id, **corp_kwargs)
     except Exception:  # noqa: BLE001
         corp = None
     bench = _bench_frame(bars, bench_hist)
-    res = bt.run_backtest(bars, corp, signals, bench, req)
+    bt_kwargs: dict[str, Any] = {}
+    if "decision_at" in inspect.signature(bt.run_backtest).parameters:
+        bt_kwargs["decision_at"] = snap.as_of
+    res = bt.run_backtest(bars, corp, signals, bench, req, **bt_kwargs)
     if res.artifact_uri is None:
         uri = _save_artifact(res.run_id, "backtest_result", json.loads(res.model_dump_json()))
         if uri:

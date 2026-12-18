@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 from datetime import date
 from itertools import combinations, pairwise
 from math import e, isfinite, sqrt
@@ -13,6 +14,8 @@ from scipy.stats import norm, rankdata
 from scipy.stats import skew as sample_skew
 
 from quant_core.schemas import INSTITUTIONAL_GATES, CpcvRequest, CpcvResult, GateVerdict
+
+from .trials import InsufficientEvidenceError, enforce_ledger_m
 
 _ANNUALIZATION = sqrt(252)
 _PBO_LIMIT = INSTITUTIONAL_GATES["cpcv_pbo_max"]
@@ -79,9 +82,21 @@ def build_cpcv_splits(
 
 
 def compute_deflated_sharpe(
-    sharpe_daily: float, n_obs: int, n_trials: int, trial_sr_std: float, skew: float, kurtosis: float
+    sharpe_daily: float,
+    n_obs: int,
+    n_trials: int,
+    trial_sr_std: float,
+    skew: float,
+    kurtosis: float,
+    *,
+    ledger_m: int | None = None,
 ) -> float:
-    """Bailey–López de Prado DSR using daily Sharpe and ordinary kurtosis."""
+    """Bailey–López de Prado DSR using daily Sharpe and ordinary kurtosis.
+
+    ``ledger_m``, when supplied, is the server trial count. A caller ``n_trials``
+    below that ledger is refused and DSR is not computed. The 0.95 gate is unchanged.
+    """
+    n_trials = enforce_ledger_m(n_trials, ledger_m)
     if n_obs < 2 or n_trials < 1 or trial_sr_std < 0:
         raise ValueError(
             "DSR requires at least two observations, one trial, and nonnegative trial dispersion"
@@ -205,11 +220,44 @@ def _count_conflicts(split: PurgedSplit, purge: int, embargo: int) -> int:
     return int(np.count_nonzero(hits))
 
 
+def quant_run_cpcv_gate(
+    returns_matrix: np.ndarray,
+    dates: list[date],
+    req: CpcvRequest,
+    baseline_returns: np.ndarray | None = None,
+    *,
+    registry: Any | None = None,
+    family_id: str | None = None,
+    expression: str | None = None,
+) -> CpcvResult:
+    """CPCV gate whose trial count ``m`` comes from the research ledger.
+
+    An explicit ``trial_count_m`` below ``family_trial_count`` raises
+    ``InsufficientEvidenceError`` and does not compute DSR.
+    """
+    ledger_m: int | None = None
+    if registry is not None and family_id:
+        ledger_m = int(registry.family_trial_count(family_id, expression))
+    if ledger_m is not None and int(req.trial_count_m) < ledger_m:
+        raise InsufficientEvidenceError(
+            f"INSUFFICIENT_EVIDENCE: trial_count_m={req.trial_count_m} < ledger m={ledger_m}; refusing DSR"
+        )
+    return run_cpcv_gate(
+        returns_matrix,
+        dates,
+        req,
+        baseline_returns,
+        ledger_trial_count=ledger_m,
+    )
+
+
 def run_cpcv_gate(
     returns_matrix: np.ndarray,
     dates: list[date],
     req: CpcvRequest,
     baseline_returns: np.ndarray | None = None,
+    *,
+    ledger_trial_count: int | None = None,
 ) -> CpcvResult:
     """Select by training Sharpe in each split and evaluate selected OOS returns.
 
@@ -222,6 +270,7 @@ def run_cpcv_gate(
         raise ValueError("Dates must match matrix rows and be strictly increasing")
     if req.trial_count_m < 1:
         raise ValueError("trial_count_m must be positive")
+    enforced_m = enforce_ledger_m(req.trial_count_m, ledger_trial_count)
     baseline = None
     if baseline_returns is not None:
         baseline = np.asarray(baseline_returns, dtype=float)
@@ -265,7 +314,7 @@ def run_cpcv_gate(
     else:
         pbo_note = "CSCV over eight consecutive blocks of the frozen matrix"
 
-    trials = max(req.trial_count_m, matrix.shape[1])
+    trials = max(enforced_m, matrix.shape[1])
     unique_trials = np.unique(matrix, axis=1)
     trial_sharpes = _sharpe(unique_trials)
     trial_evidence = np.isfinite(trial_sharpes).all() and (trials == 1 or len(trial_sharpes) > 1)
@@ -293,7 +342,10 @@ def run_cpcv_gate(
                     dispersion,
                     float(sample_skew(daily)),
                     float(sample_kurtosis(daily, fisher=False)),
+                    ledger_m=ledger_trial_count,
                 )
+            except InsufficientEvidenceError:
+                raise
             except ValueError:
                 continue
             path_dsrs.append(dsr)
@@ -361,7 +413,7 @@ def run_cpcv_gate(
     baseline_sharpe = float(_sharpe(baseline)) if baseline is not None else float("nan")
     from .formal import _candidate_fdr
 
-    spa, fdr_items = _candidate_fdr(matrix, baseline, trials)
+    spa, fdr_items = _candidate_fdr(matrix, baseline, trials, ledger_m=ledger_trial_count)
     return CpcvResult(
         experiment_id=req.experiment_id,
         n_splits=req.n_splits,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 
 import httpx
@@ -12,6 +12,7 @@ import numpy as np
 import polars as pl
 import pytest
 
+from quant_core.backtest.engine import run_backtest
 from quant_core.lake import (
     PIT_BAR_COLUMNS,
     ST_MAIN_RULE_CHANGE_DATE,
@@ -29,13 +30,17 @@ from quant_core.providers import (
     SecEdgarProvider,
     TushareProvider,
 )
+from quant_core.lake.store import CANONICAL_TABLES
 from quant_core.schemas import (
     AsyncJobRecord,
     AvailabilityMode,
+    BacktestEngineMode,
+    BacktestRequest,
     BoardType,
     ExperimentRecord,
     GateVerdict,
     Market,
+    MicrostructureConfig,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -553,3 +558,201 @@ def test_experiment_registry_artifacts_and_jobs_roundtrip(golden_lake: tuple[Qua
     assert fetched.status == "running"
     assert fetched.progress_pct == 45
     assert fetched.artifact_uri == json_art.uri
+
+
+def _unit_bar(day: date, available_at: datetime | None, **overrides: object) -> dict:
+    row: dict = {
+        "listing_id": "CN:TEST",
+        "symbol": "600000.SH",
+        "market": "CN_A",
+        "trade_date": day,
+        "open": 10.0,
+        "high": 10.2,
+        "low": 9.8,
+        "close": 10.1,
+        "pre_close": 10.0,
+        "vwap": 10.0,
+        "volume_shares": 100_000,
+        "amount_ccy": 1_000_000.0,
+        "adj_factor": 1.0,
+        "up_limit": 11.0,
+        "down_limit": 9.0,
+        "is_suspended": False,
+        "is_st": False,
+        "float_market_cap": 1e9,
+        "source_id": "unit",
+        "available_at": available_at,
+        "quality_state": "observed",
+    }
+    row.update(overrides)
+    return row
+
+
+def _unit_tables(bars: pl.DataFrame, corp: pl.DataFrame | None = None) -> dict[str, pl.DataFrame]:
+    life = pl.DataFrame(
+        {
+            "listing_id": ["CN:TEST"],
+            "name": ["Unit"],
+            "board": ["MAIN"],
+            "list_date": [date(2020, 1, 1)],
+            "delist_date": [None],
+        }
+    )
+    industry = pl.DataFrame(
+        {
+            "listing_id": ["CN:TEST"],
+            "symbol": ["600000.SH"],
+            "taxonomy": ["SW2021"],
+            "valid_from": [date(2020, 1, 1)],
+            "valid_to": [None],
+            "l1_name": ["测试"],
+        }
+    )
+    universe = pl.DataFrame(
+        schema={
+            "universe_id": pl.Utf8,
+            "listing_id": pl.Utf8,
+            "effective_from": pl.Date,
+            "effective_to": pl.Date,
+        }
+    )
+    tables = {name: pl.DataFrame() for name in CANONICAL_TABLES}
+    tables["bar_raw_1d"] = bars
+    tables["instrument_lifecycle"] = life
+    tables["industry_membership"] = industry
+    tables["universe_member"] = universe
+    if corp is not None:
+        tables["corp_action"] = corp
+    return tables
+
+
+def test_failed_qa_does_not_replace_latest_and_parquet_sha_is_checked(tmp_path: Path) -> None:
+    lake = QuantLake(root_dir=tmp_path / "lake")
+    day = date(2024, 6, 3)
+    good_bars = pl.DataFrame([_unit_bar(day, datetime(2024, 6, 3, 8, 0, tzinfo=UTC))])
+    good = lake.publish_snapshot(
+        snapshot_id="snap-good",
+        as_of=datetime(2024, 6, 3, 16, 0, tzinfo=UTC),
+        tables=_unit_tables(good_bars),
+        markets=[Market.CN_A],
+        run_qa=False,
+    )
+    assert lake.get_latest_snapshot().snapshot_id == good.snapshot_id
+
+    bad_bars = good_bars.with_columns((pl.col("low") - 5.0).alias("high"))
+    failed = lake.publish_snapshot(
+        snapshot_id="snap-ohlcv-broken",
+        as_of=datetime(2024, 6, 4, 16, 0, tzinfo=UTC),
+        tables=_unit_tables(bad_bars),
+        markets=[Market.CN_A],
+        run_qa=True,
+    )
+    assert failed.qa_status == "fail"
+    assert lake.get_latest_snapshot().snapshot_id == "snap-good"
+    reasons = list((lake.root_dir / "quarantine").rglob("reason.json"))
+    assert reasons
+    assert "QA-01" in reasons[0].read_text(encoding="utf-8") or "OHLCV" in reasons[0].read_text(encoding="utf-8")
+
+    manifest = lake._read_manifest("snap-good")
+    parquet = lake.root_dir / manifest["tables"]["bar_raw_1d"]["path"]
+    parquet.write_bytes(parquet.read_bytes() + b"tamper")
+    with pytest.raises(ValueError, match="SHA-256"):
+        lake.load_bars("CN_A", snapshot_id="snap-good")
+
+
+def test_decision_clock_hides_future_bars_and_unannounced_dividends(tmp_path: Path) -> None:
+    trade_day = date(2024, 6, 3)
+    next_day = date(2024, 6, 4)
+    later = date(2024, 6, 5)
+    bars = pl.DataFrame(
+        [
+            _unit_bar(trade_day, datetime(2024, 6, 4, 9, 0, tzinfo=UTC)),
+            _unit_bar(next_day, None, close=10.1, open=10.0, high=10.2, low=9.9),
+        ]
+    )
+    announced_late = datetime(2024, 6, 3, 18, 0, tzinfo=UTC)
+    corp = pl.DataFrame(
+        [
+            {
+                "action_id": "div-late",
+                "listing_id": "CN:TEST",
+                "symbol": "600000.SH",
+                "ex_date": later,
+                "record_date": next_day,
+                "pay_date": later,
+                "cash_dividend_per_share": 1.0,
+                "split_ratio": 1.0,
+                "bonus_share_ratio": 0.0,
+                "announced_at": announced_late,
+                "source_id": "unit",
+            }
+        ]
+    )
+    lake = QuantLake(root_dir=tmp_path / "pit")
+    lake.publish_snapshot(
+        snapshot_id="snap-pit-clock",
+        as_of=datetime(2024, 6, 6, 16, 0, tzinfo=UTC),
+        tables=_unit_tables(bars, corp),
+        markets=[Market.CN_A],
+        run_qa=False,
+    )
+    early = datetime.combine(trade_day, time(15, 0), tzinfo=UTC)
+    hidden = lake.load_bars("CN_A", snapshot_id="snap-pit-clock", decision_at=early)
+    visible = lake.load_bars("CN_A", snapshot_id="snap-pit-clock", decision_at=next_day)
+    assert hidden.height == 0
+    assert visible.height == 1
+    assert visible["trade_date"][0] == trade_day
+    assert list((lake.root_dir / "quarantine").rglob("reason.json"))
+
+    decision = datetime.combine(trade_day, time(15, 0), tzinfo=UTC)
+    assert lake.load_corp_actions("snap-pit-clock", decision_at=decision).height == 0
+    assert lake.load_corp_actions(
+        "snap-pit-clock", decision_at=datetime(2024, 6, 3, 18, 0, tzinfo=UTC)
+    ).height == 1
+
+    hold_days = [trade_day, next_day, later, date(2024, 6, 6)]
+    bt_bars = pl.DataFrame(
+        [
+            {
+                "trade_date": day,
+                "symbol": "600000.SH",
+                "listing_id": "CN:TEST",
+                "name": "Unit",
+                "board": "MAIN",
+                "market": "CN_A",
+                "industry_l1": "测试",
+                "pre_close": 10.0,
+                "open": 10.0,
+                "high": 10.0,
+                "low": 10.0,
+                "close": 10.0,
+                "volume_shares": 80_000,
+                "is_st": False,
+                "is_suspended": False,
+                "adj_factor": 1.0,
+            }
+            for day in hold_days
+        ]
+    )
+    signal = pl.DataFrame({"trade_date": [trade_day], "symbol": ["600000.SH"], "target_weight": [1.0]})
+    bench = pl.DataFrame({"trade_date": hold_days, "return": [0.0] * len(hold_days)})
+    micro = MicrostructureConfig(
+        rebalance_freq="daily",
+        commission_bps=0,
+        stamp_duty_sell_bps=0,
+        transfer_fee_bps=0,
+        impact_coeff_y=0,
+    )
+    request = BacktestRequest(engine=BacktestEngineMode.SCREENING, initial_cash=1000, microstructure=micro)
+    plain = run_backtest(bt_bars, None, signal, bench, request)
+    blocked = run_backtest(bt_bars, corp, signal, bench, request, decision_at=decision)
+    admitted = run_backtest(
+        bt_bars,
+        corp,
+        signal,
+        bench,
+        request,
+        decision_at=datetime(2024, 6, 3, 18, 0, tzinfo=UTC),
+    )
+    assert blocked.strategy_nav[-1] == pytest.approx(plain.strategy_nav[-1])
+    assert admitted.strategy_nav[-1] != pytest.approx(plain.strategy_nav[-1])

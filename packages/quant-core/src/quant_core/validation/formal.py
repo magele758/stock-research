@@ -157,9 +157,25 @@ def stationary_block_bootstrap(
 
 
 def benjamini_hochberg_fdr(
-    p_values: Sequence[float], total_trials_m: int | None = None, alpha: float = 0.05
+    p_values: Sequence[float],
+    total_trials_m: int | None = None,
+    alpha: float = 0.05,
+    *,
+    ledger_m: int | None = None,
 ) -> dict[str, Any]:
-    """Adjust observed p-values, treating unobserved registered slots as p=1."""
+    """Adjust observed p-values, treating unobserved registered slots as p=1.
+
+    ``ledger_m`` is the server trial count. A supplied ``total_trials_m`` below
+    the ledger is refused; the adjustment is never run with an understated ``m``.
+    """
+    if ledger_m is not None:
+        from .trials import InsufficientEvidenceError
+
+        if total_trials_m is not None and int(total_trials_m) < int(ledger_m):
+            raise InsufficientEvidenceError(
+                f"INSUFFICIENT_EVIDENCE: trial_count_m={int(total_trials_m)} < ledger m={int(ledger_m)}; refusing DSR"
+            )
+        total_trials_m = int(ledger_m) if total_trials_m is None else max(int(total_trials_m), int(ledger_m))
     p = np.asarray(p_values, dtype=float)
     if p.ndim != 1 or not np.all(np.isfinite(p) & (p >= 0) & (p <= 1)):
         raise ValueError("p_values must be one-dimensional and within [0, 1]")
@@ -250,10 +266,16 @@ def _candidate_fdr(
     *,
     n_boot: int = 500,
     seed: int = 42,
+    ledger_m: int | None = None,
 ) -> tuple[dict[str, float], list[dict[str, Any]]]:
     differences = _return_differences(candidate_returns, benchmark_returns)
     spa, p_values = _return_tests(differences, n_boot=n_boot, seed=seed)
-    fdr = benjamini_hochberg_fdr(p_values, max(trial_count_m, differences.shape[1]), GATES["bh_fdr_q_max"])
+    fdr = benjamini_hochberg_fdr(
+        p_values,
+        max(trial_count_m, differences.shape[1]),
+        GATES["bh_fdr_q_max"],
+        ledger_m=ledger_m,
+    )
     return spa, [
         {
             "candidate_index": i,

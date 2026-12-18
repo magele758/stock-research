@@ -327,6 +327,9 @@ def _build_corp_actions(cn_cal: list[date], us_cal: list[date]) -> list[dict[str
         rec_d = ex_d - timedelta(days=1)
         pay_d = ex_d + timedelta(days=5)
         ann_d = ex_d - timedelta(days=14)
+        announced_at = datetime(ann_d.year, ann_d.month, ann_d.day, 10, 0, tzinfo=UTC)
+        if announced_at.date() > ex_d:
+            raise ValueError(f"announced_at {announced_at.date()} is after ex_date {ex_d}")
         rows.append(
             {
                 "action_id": f"ca-golden-{idx:03d}",
@@ -338,7 +341,7 @@ def _build_corp_actions(cn_cal: list[date], us_cal: list[date]) -> list[dict[str
                 "cash_dividend_per_share": float(cash_div),
                 "split_ratio": float(split_r),
                 "bonus_share_ratio": float(bonus_r),
-                "announced_at": datetime(ann_d.year, ann_d.month, ann_d.day, 10, 0, tzinfo=UTC),
+                "announced_at": announced_at,
                 "source_id": src,
             }
         )
@@ -523,6 +526,9 @@ def _generate_bars(
             float_mcap = round(close_px * shares_m * 1e6, 2)
             free_float_mcap = round(float_mcap * 0.72, 2)
             avail_ts = datetime(d.year, d.month, d.day, 8, 0 if spec.market == Market.CN_A else 21, tzinfo=UTC)
+            # Vendor-style session availability must already be known at the snapshot clock.
+            if avail_ts > SNAPSHOT_AS_OF:
+                avail_ts = SNAPSHOT_AS_OF
 
             bars.append(
                 {
